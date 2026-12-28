@@ -1,0 +1,90 @@
+export const DOMAIN_FACES = [
+  'minX',
+  'maxX',
+  'minY',
+  'maxY',
+  'minZ',
+  'maxZ',
+] as const;
+
+export type DomainFace = (typeof DOMAIN_FACES)[number];
+export type BoundaryConditionType =
+  | 'velocity_inlet'
+  | 'pressure_inlet'
+  | 'outlet'
+  | 'wall'
+  | 'symmetry';
+export type SolverStatus = 'ready' | 'running' | 'completed' | 'error';
+export type SolverJobStatus = 'queued' | 'running' | 'completed' | 'failed';
+export type FlowRegime = 'incompressible' | 'compressible';
+export type MeshResolutionPreset =
+  | 'coarse'
+  | 'medium'
+  | 'fine'
+  | 'ultra'
+  | 'custom';
+
+export interface BoundaryCondition {
+  type: BoundaryConditionType;
+  velocityMagnitude: number;
+  pressure: number | null;
+}
+
+export interface DomainDimensions {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export type BoundaryConditionMap = Partial<
+  Record<DomainFace, BoundaryCondition>
+>;
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  updatedAt: string;
+  status: SolverStatus;
+  kinematicViscosity: number;
+  flowRegime: FlowRegime;
+  temperatureK: number;
+  endTime: number;
+  meshResolutionPreset: MeshResolutionPreset;
+  baseCellSize: number;
+  cellsX: number;
+  cellsY: number;
+  cellsZ: number;
+  surfaceRefinementLevel: number;
+  meshUrl?: string;
+  domain?: DomainDimensions;
+  boundaryConditions?: BoundaryConditionMap;
+}
+
+export interface SystemStatus {
+  openfoamInstalled: boolean;
+  paraviewInstalled: boolean;
+  cpuCores: number;
+}
+
+export interface CreateProjectInput {
+  name: string;
+}
+
+export interface GeometryUploadResult {
+  filename: string;
+  meshUrl: string;
+}
+
+export interface SolverJob {
+  jobId: string;
+  projectId: string;
+  status: SolverJobStatus;
+  eventsUrl: string;
+}
+
+export interface ParaViewLaunchResult {
+  status: 'started';
+  pid: number;
+  caseFile: string;
+}
