@@ -1,5 +1,5 @@
 import { Component, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Canvas, useLoader, useThree } from '@react-three/fiber';
+import { Canvas, useLoader } from '@react-three/fiber';
 import {
   GizmoHelper,
   GizmoViewport,
@@ -7,7 +7,7 @@ import {
   Html,
   OrbitControls,
 } from '@react-three/drei';
-import { BoxGeometry, DoubleSide, EdgesGeometry, Vector3 } from 'three';
+import { BoxGeometry, DoubleSide, EdgesGeometry } from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import {
   Activity,
@@ -219,13 +219,11 @@ function FaceHighlight({
 
 function StlModel({
   url,
-  domain,
 }: {
   url: string;
-  domain: DomainDimensions;
 }) {
   const loadedGeometry = useLoader(STLLoader, url);
-  const { geometry, scale } = useMemo(() => {
+  const geometry = useMemo(() => {
     const centered = loadedGeometry.clone();
     centered.computeBoundingBox();
     const bounds = centered.boundingBox;
@@ -233,26 +231,18 @@ function StlModel({
       centered.dispose();
       throw new Error('The STL file does not contain a valid mesh.');
     }
-    const dimensions = bounds.getSize(new Vector3());
     centered.translate(
       -(bounds.min.x + bounds.max.x) / 2,
       -(bounds.min.y + bounds.max.y) / 2,
       -(bounds.min.z + bounds.max.z) / 2,
     );
-    const largest = Math.max(dimensions.x, dimensions.y, dimensions.z);
-    return {
-      geometry: centered,
-      scale:
-        largest > 0
-          ? (Math.min(domain.x, domain.y, domain.z) * 0.62) / largest
-          : 1,
-    };
-  }, [loadedGeometry, domain.x, domain.y, domain.z]);
+    return centered;
+  }, [loadedGeometry]);
 
   useEffect(() => () => geometry.dispose(), [geometry]);
 
   return (
-    <mesh geometry={geometry} scale={scale} castShadow receiveShadow>
+    <mesh geometry={geometry} scale={[1, 1, 1]} castShadow receiveShadow>
       <meshStandardMaterial
         color="#a8b5c2"
         metalness={0.52}
@@ -280,16 +270,20 @@ function Viewport({
   showAxes: boolean;
   onFaceSelect?: (face: DomainFace) => void;
 }) {
-  const maxDomain = Math.max(domain.x, domain.y, domain.z);
+  const [camera] = useState(() => ({
+    position: [domain.x * 1.25, domain.y * 1.15, domain.z * 1.55] as [
+      number,
+      number,
+      number,
+    ],
+    up: [0, 0, 1] as [number, number, number],
+    fov: 42,
+    near: 0.1,
+    far: 10_000,
+  }));
   return (
     <Canvas
-      camera={{
-        position: [domain.x * 1.25, domain.y * 1.15, domain.z * 1.55],
-        up: [0, 0, 1],
-        fov: 42,
-        near: 0.1,
-        far: Math.max(100, maxDomain * 20),
-      }}
+      camera={camera}
       dpr={[1, 1.75]}
       gl={{ antialias: true, alpha: true }}
     >
@@ -299,14 +293,14 @@ function Viewport({
       <directionalLight position={[-5, 1, -4]} intensity={0.65} color="#70a9c2" />
       {showGrid && (
         <Grid
-          position={[0, 0, -domain.z / 2 - 0.012]}
+          position={[0, 0, -0.012]}
           rotation={[Math.PI / 2, 0, 0]}
-          args={[Math.max(30, maxDomain * 5), Math.max(30, maxDomain * 5)]}
-          cellSize={Math.max(0.25, maxDomain / 24)}
-          sectionSize={Math.max(1, maxDomain / 6)}
+          args={[30, 30]}
+          cellSize={0.25}
+          sectionSize={1.5}
           cellColor="#263039"
           sectionColor="#35414a"
-          fadeDistance={maxDomain * 5}
+          fadeDistance={150}
           fadeStrength={1.1}
           infiniteGrid
         />
@@ -320,12 +314,13 @@ function Viewport({
       {meshUrl && (
         <Suspense fallback={null}>
           <MeshErrorBoundary key={meshUrl} meshUrl={meshUrl}>
-            <StlModel url={meshUrl} domain={domain} />
+            <group>
+              <StlModel url={meshUrl} />
+            </group>
           </MeshErrorBoundary>
         </Suspense>
       )}
       <OrbitControls makeDefault enableDamping dampingFactor={0.08} />
-      <FitCamera domain={domain} />
       {showAxes && (
         <GizmoHelper alignment="bottom-right" margin={[76, 76]}>
           <GizmoViewport
@@ -336,15 +331,6 @@ function Viewport({
       )}
     </Canvas>
   );
-}
-
-function FitCamera({ domain }: { domain: DomainDimensions }) {
-  const camera = useThree((state) => state.camera);
-  useEffect(() => {
-    camera.position.set(domain.x * 1.25, domain.y * 1.15, domain.z * 1.55);
-    camera.lookAt(0, 0, 0);
-  }, [camera, domain.x, domain.y, domain.z]);
-  return null;
 }
 
 class MeshErrorBoundary extends Component<
