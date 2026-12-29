@@ -115,6 +115,12 @@ launcher to stop both services. The API health and environment status are
 available at `http://127.0.0.1:8000/health` and
 `http://127.0.0.1:8000/api/system/status`.
 
+To add an optional KDE or other desktop-environment shortcut, run
+`./install-desktop.sh` from the repository. It writes
+`~/.local/share/applications/openflow.desktop` and points its `Exec` entry to
+the resolved absolute path of this checkout's `start.sh`. The shortcut starts
+both services in a terminal and opens the frontend in the browser.
+
 ## 4. Prepare an STL in Blender
 
 1. Set Blender's scene units to Metric and model dimensions in meters. Keep the

@@ -1,5 +1,9 @@
 # OpenFlow
 
+<p align="center">
+  <img src="frontend/public/openflow-logo.svg" alt="OpenFlow logo" width="112" height="112" />
+</p>
+
 OpenFlow is a local CFD desktop web application for creating, meshing, running,
 and inspecting OpenFOAM cases. Its interface uses a dark CAD-style workspace
 with a Three.js viewport and live solver logs.

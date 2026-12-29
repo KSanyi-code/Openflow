@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+export HWLOC_COMPONENTS=-gl
+[ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc" || true
+
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_PYTHON="$ROOT_DIR/backend/.venv/bin/python"
 FRONTEND_VITE="$ROOT_DIR/frontend/node_modules/.bin/vite"
@@ -86,3 +89,4 @@ done
 
 printf 'An OpenFlow service exited; stopping the remaining service.\n' >&2
 exit 1
+

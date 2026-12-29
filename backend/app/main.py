@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 from contextlib import asynccontextmanager
@@ -38,7 +39,10 @@ from .services.project_manager import (
     ProjectManager,
     ProjectNotFoundError,
 )
-from .services.solver_runner import OPENFOAM_BASHRC, SolverRunner
+from .services.solver_runner import (
+    OPENFOAM_BASHRC,
+    SolverRunner,
+)
 
 project_manager = ProjectManager()
 solver_runner = SolverRunner(project_manager.set_status)
@@ -285,53 +289,25 @@ async def stream_solver_events(
 @api.post("/projects/{project_id}/open-paraview")
 def open_project_in_paraview(project_id: str) -> dict[str, str | int]:
     case_dir = project_manager.get_case_dir(project_id)
-    case_file = case_dir / "case.foam"
-    case_file.touch(exist_ok=True)
+    foam_file = case_dir / "case.foam"
+    foam_file.touch(exist_ok=True)
 
     try:
-        probe = subprocess.run(
-            [
-                "bash",
-                "-lc",
-                'source "$1" >/dev/null 2>&1 && command -v paraview',
-                "openflow-paraview",
-                str(OPENFOAM_BASHRC),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
+        process = subprocess.Popen(
+            ["bash", "-lc", f"paraview {shlex.quote(str(foam_file))}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            env=os.environ.copy(),
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
+    except OSError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Timed out while locating ParaView in the OpenFOAM environment.",
+            detail=f"Failed to launch ParaView: {exc}",
         ) from exc
-
-    executable = probe.stdout.strip()
-    if probe.returncode != 0 or not executable:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="ParaView is not available in the OpenFOAM environment.",
-        )
-
-    process = subprocess.Popen(
-        [
-            "bash",
-            "-lc",
-            'source "$1" >/dev/null 2>&1 && exec "$2" "$3"',
-            "openflow-paraview",
-            str(OPENFOAM_BASHRC),
-            executable,
-            str(case_file),
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-    )
-    return {"status": "started", "pid": process.pid, "caseFile": str(case_file)}
+    return {"status": "started", "pid": process.pid, "caseFile": str(foam_file)}
 
 
 app.include_router(api)
