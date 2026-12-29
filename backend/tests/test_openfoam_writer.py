@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import struct
 import unittest
 from pathlib import Path
 
@@ -10,10 +11,12 @@ from app.schemas import (
     DomainFace,
     FlowRegime,
     MeshResolutionPreset,
+    ModelTransform,
     Point3D,
     ProjectConfig,
+    Scale3D,
 )
-from app.services.openfoam_writer import generate_case
+from app.services.openfoam_writer import generate_case, transform_stl
 
 
 def make_config(
@@ -27,8 +30,22 @@ def make_config(
     base_cell_size: float = 0.1,
     cell_counts: tuple[int, int, int] | None = None,
     surface_refinement_level: int = 2,
+    domain_center: Point3D | None = None,
 ) -> ProjectConfig:
     values: dict[str, object] = {}
+    if domain_center is not None:
+        values.update(
+            domainMin=Point3D(
+                x=domain_center.x - 1,
+                y=domain_center.y - 1,
+                z=domain_center.z - 1,
+            ),
+            domainMax=Point3D(
+                x=domain_center.x + 1,
+                y=domain_center.y + 1,
+                z=domain_center.z + 1,
+            ),
+        )
     if cell_counts is not None:
         values.update(
             cellsX=cell_counts[0],
@@ -40,8 +57,8 @@ def make_config(
         name="Case 1",
         createdAt="2026-12-28T00:00:00Z",
         updatedAt="2026-12-28T00:00:00Z",
-        domainMin=Point3D(x=-1, y=-1, z=-1),
-        domainMax=Point3D(x=1, y=1, z=1),
+        domainMin=values.pop("domainMin", Point3D(x=-1, y=-1, z=-1)),
+        domainMax=values.pop("domainMax", Point3D(x=1, y=1, z=1)),
         meshFile=mesh_file,
         flowRegime=flow_regime,
         kinematicViscosity=kinematic_viscosity,
@@ -63,11 +80,61 @@ def make_config(
             )
             for face in DomainFace
         },
+        **(
+            {"domainCenter": domain_center}
+            if domain_center is not None
+            else {}
+        ),
         **values,
     )
 
 
 class OpenFoamWriterTests(unittest.TestCase):
+    def test_binary_stl_transform_matches_three_xyz_euler_order(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            raw_path = Path(temporary_directory) / "raw_triangle.stl"
+            transformed_path = Path(temporary_directory) / "triangle.stl"
+            raw_path.write_bytes(
+                b"Triangle fixture".ljust(80, b"\0")
+                + struct.pack("<I", 1)
+                + struct.pack(
+                    "<12fH",
+                    0,
+                    0,
+                    1,
+                    1,
+                    2,
+                    3,
+                    4,
+                    2,
+                    3,
+                    1,
+                    5,
+                    3,
+                    0,
+                )
+            )
+            transform = ModelTransform(
+                position=Point3D(x=5, y=-2, z=7),
+                rotation=Point3D(x=90, y=90, z=90),
+                scale=Scale3D(x=2, y=3, z=4),
+            )
+
+            transform_stl(raw_path, transformed_path, transform)
+
+            output = transformed_path.read_bytes()
+
+        self.assertEqual(struct.unpack_from("<I", output, 80)[0], 1)
+        normal = struct.unpack_from("<3f", output, 84)
+        self.assertAlmostEqual(normal[0], 1, places=5)
+        self.assertAlmostEqual(normal[1], 0, places=5)
+        self.assertAlmostEqual(normal[2], 0, places=5)
+        first_vertex = struct.unpack_from("<3f", output, 96)
+        self.assertAlmostEqual(first_vertex[0], 17, places=5)
+        self.assertAlmostEqual(first_vertex[1], -8, places=5)
+        self.assertAlmostEqual(first_vertex[2], 9, places=5)
+        self.assertEqual(len(output), 134)
+
     def test_resolution_presets_generate_proportional_cell_counts(self) -> None:
         expected = {
             MeshResolutionPreset.COARSE: (0.2, 10),
@@ -100,6 +167,27 @@ class OpenFoamWriterTests(unittest.TestCase):
                 "hex (0 1 2 3 4 5 6 7) (7 3 1)",
                 block_mesh,
             )
+
+    def test_block_mesh_vertices_follow_domain_center(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            case_dir = Path(temporary_directory)
+            generate_case(
+                case_dir,
+                make_config(None, domain_center=Point3D(x=10, y=-3, z=2)),
+            )
+            block_mesh = (case_dir / "system" / "blockMeshDict").read_text()
+
+        self.assertIn(
+            "    (9 -4 1)\n"
+            "    (11 -4 1)\n"
+            "    (11 -2 1)\n"
+            "    (9 -2 1)\n"
+            "    (9 -4 3)\n"
+            "    (11 -4 3)\n"
+            "    (11 -2 3)\n"
+            "    (9 -2 3)",
+            block_mesh,
+        )
 
     def test_incompressible_writer_uses_selected_viscosity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -279,13 +367,25 @@ class OpenFoamWriterTests(unittest.TestCase):
             case_dir = Path(temporary_directory)
             (case_dir / "constant" / "triSurface").mkdir(parents=True)
             (case_dir / "constant" / "triSurface" / "body.stl").write_text(
-                "solid body\nendsolid body\n",
+                "solid body\n"
+                "facet normal 0 0 1\n"
+                "outer loop\n"
+                "vertex 0 0 0\n"
+                "vertex 1 0 0\n"
+                "vertex 0 1 0\n"
+                "endloop\n"
+                "endfacet\n"
+                "endsolid body\n",
                 encoding="utf-8",
             )
 
             generate_case(
                 case_dir,
-                make_config("body.stl", surface_refinement_level=4),
+                make_config(
+                    "body.stl",
+                    surface_refinement_level=4,
+                    domain_center=Point3D(x=10, y=-3, z=2),
+                ),
             )
 
             mesh_quality_dict = case_dir / "system" / "meshQualityDict"
@@ -302,6 +402,7 @@ class OpenFoamWriterTests(unittest.TestCase):
                 case_dir / "system" / "snappyHexMeshDict"
             ).read_text(encoding="utf-8")
             self.assertIn("level (4 4);", snappy_dict)
+            self.assertIn("insidePoint (9.1 -2.1 2.9);", snappy_dict)
 
     def test_mesh_quality_dictionary_is_removed_without_snappy(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

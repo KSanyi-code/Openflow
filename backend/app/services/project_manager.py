@@ -177,6 +177,8 @@ class ProjectManager:
             domain=config.domain_dimensions,
             domainMin=config.domain_min,
             domainMax=config.domain_max,
+            domainCenter=config.domain_center,
+            modelTransform=config.model_transform,
             meshResolutionPreset=config.mesh_resolution_preset,
             baseCellSize=config.base_cell_size,
             cellsX=config.cells_x,
@@ -219,6 +221,14 @@ class ProjectManager:
             self.get_geometry_path(project_id, config.mesh_file)
             return True
 
+    def prepare_case(self, project_id: str) -> Path:
+        with self._lock:
+            case_dir = self._case_dir(project_id)
+            config = self._load_config(case_dir)
+            generate_case(case_dir, config)
+            self._save_config(case_dir, config)
+            return case_dir
+
     def create_project(self, request: ProjectCreateRequest) -> ProjectResponse:
         with self._lock:
             self.initialize()
@@ -260,21 +270,16 @@ class ProjectManager:
             provided = request.model_fields_set
             values = current.model_dump()
 
-            if request.domain is not None:
-                center = {
-                    axis: (
-                        getattr(current.domain_min, axis)
-                        + getattr(current.domain_max, axis)
-                    )
-                    / 2
-                    for axis in ("x", "y", "z")
-                }
+            if request.domain is not None or request.domain_center is not None:
+                center = request.domain_center or current.domain_center
+                dimensions = request.domain or current.domain_dimensions
+                values["domain_center"] = center.model_dump()
                 values["domain_min"] = {
-                    axis: center[axis] - getattr(request.domain, axis) / 2
+                    axis: getattr(center, axis) - getattr(dimensions, axis) / 2
                     for axis in ("x", "y", "z")
                 }
                 values["domain_max"] = {
-                    axis: center[axis] + getattr(request.domain, axis) / 2
+                    axis: getattr(center, axis) + getattr(dimensions, axis) / 2
                     for axis in ("x", "y", "z")
                 }
 
@@ -282,6 +287,18 @@ class ProjectManager:
                 values["domain_min"] = request.domain_min.model_dump()
             if request.domain_max is not None:
                 values["domain_max"] = request.domain_max.model_dump()
+            if request.domain_min is not None or request.domain_max is not None:
+                center = {
+                    axis: (
+                        values["domain_min"][axis]
+                        + values["domain_max"][axis]
+                    )
+                    / 2
+                    for axis in ("x", "y", "z")
+                }
+                values["domain_center"] = center
+            if request.model_transform is not None:
+                values["model_transform"] = request.model_transform.model_dump()
             if request.boundary_conditions is not None:
                 values["boundary_conditions"] = {
                     **current.boundary_conditions,
@@ -355,6 +372,9 @@ class ProjectManager:
                 raise InvalidGeometryError("Geometry path must remain inside triSurface.")
             if not geometry_path.is_file():
                 raise ProjectNotFoundError(f"Geometry file '{filename}' was not found.")
+            raw_geometry_path = geometry_dir / f"raw_{filename}"
+            if raw_geometry_path.is_file():
+                return raw_geometry_path
             return geometry_path
 
     def save_geometry(
@@ -374,9 +394,11 @@ class ProjectManager:
             geometry_dir = case_dir / "constant" / "triSurface"
             geometry_dir.mkdir(parents=True, exist_ok=True)
             target = geometry_dir / filename
-            if target.exists():
+            raw_target = geometry_dir / f"raw_{filename}"
+            if target.exists() or raw_target.exists():
                 filename = f"{stem}-{uuid4().hex[:8]}.stl"
                 target = geometry_dir / filename
+                raw_target = geometry_dir / f"raw_{filename}"
 
             temporary_path: Path | None = None
             total_bytes = 0
@@ -400,7 +422,7 @@ class ProjectManager:
                         raise InvalidGeometryError("STL upload is empty.")
                     temporary.flush()
                     os.fsync(temporary.fileno())
-                os.replace(temporary_path, target)
+                os.replace(temporary_path, raw_target)
                 temporary_path = None
 
                 current = self._load_config(case_dir)

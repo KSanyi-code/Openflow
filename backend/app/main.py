@@ -214,7 +214,7 @@ async def run_project(project_id: str) -> SolverJobCreatedResponse:
             detail=f"OpenFOAM environment not found: {OPENFOAM_BASHRC}",
         )
 
-    case_dir = project_manager.get_case_dir(project_id)
+    case_dir = project_manager.prepare_case(project_id)
     has_mesh = project_manager.project_has_local_mesh(project_id)
     project = project_manager.get_project(project_id)
     solver_name = (

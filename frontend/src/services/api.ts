@@ -1,10 +1,12 @@
 import type {
   BoundaryConditionMap,
   CreateProjectInput,
+  DomainCenter,
   DomainDimensions,
   FlowRegime,
   GeometryUploadResult,
   MeshResolutionPreset,
+  ModelTransform,
   ParaViewLaunchResult,
   Project,
   SolverJob,
@@ -63,6 +65,8 @@ export const projectsApi = {
     id: string,
     input: {
       domain: DomainDimensions;
+      domainCenter: DomainCenter;
+      modelTransform: ModelTransform;
       meshUrl: string;
       boundaryConditions: BoundaryConditionMap;
       kinematicViscosity: number;

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,9 +10,12 @@ from pathlib import Path
 from app.schemas import (
     BoundaryConditionType,
     DomainFace,
+    ModelTransform,
+    Point3D,
     ProjectConfig,
     ProjectCreateRequest,
     ProjectUpdateRequest,
+    Scale3D,
 )
 from app.services.project_manager import ProjectManager
 
@@ -31,6 +36,7 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             self.assertEqual(initial_config["flowRegime"], "incompressible")
             self.assertEqual(initial_config["temperatureK"], 300.0)
             self.assertEqual(initial_config["endTime"], 1000)
+            self.assertEqual(initial_config["domainCenter"], {"x": 0, "y": 0, "z": 0})
             self.assertEqual(initial_config["meshResolutionPreset"], "medium")
             self.assertEqual(initial_config["baseCellSize"], 0.1)
             self.assertEqual(
@@ -123,6 +129,31 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
         self.assertEqual(config.base_cell_size, 0.1)
         self.assertEqual((config.cells_x, config.cells_y, config.cells_z), (20, 20, 20))
 
+    def test_legacy_config_derives_center_from_shifted_domain_bounds(self) -> None:
+        config = ProjectConfig.model_validate(
+            {
+                "id": "shifted-legacy",
+                "name": "Shifted legacy case",
+                "createdAt": "2026-12-28T00:00:00Z",
+                "updatedAt": "2026-12-28T00:00:00Z",
+                "domainMin": {"x": 4, "y": -3, "z": 10},
+                "domainMax": {"x": 8, "y": 5, "z": 14},
+            }
+        )
+
+        self.assertEqual(
+            config.domain_center.model_dump(),
+            {"x": 6, "y": 1, "z": 12},
+        )
+        self.assertEqual(
+            config.domain_min.model_dump(),
+            {"x": 4, "y": -3, "z": 10},
+        )
+        self.assertEqual(
+            config.domain_max.model_dump(),
+            {"x": 8, "y": 5, "z": 14},
+        )
+
     def test_resolution_preset_recalculates_when_domain_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             manager = ProjectManager(Path(temporary_directory))
@@ -166,6 +197,102 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
                 (custom.cells_x, custom.cells_y, custom.cells_z),
                 (23, 11, 5),
             )
+
+    def test_domain_center_and_size_persist_as_shifted_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manager = ProjectManager(Path(temporary_directory))
+            project = manager.create_project(
+                ProjectCreateRequest(name="centered-case")
+            )
+            updated = manager.update_project(
+                project.id,
+                ProjectUpdateRequest.model_validate(
+                    {
+                        "domain": {"x": 6, "y": 3, "z": 2},
+                        "domainCenter": {"x": 4, "y": -2, "z": 5},
+                    }
+                ),
+            )
+            saved = json.loads(
+                (Path(project.path) / "case_config.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(updated.domain_center.x, 4)
+        self.assertEqual(updated.domain_center.y, -2)
+        self.assertEqual(updated.domain_center.z, 5)
+        self.assertEqual(updated.domain_min.model_dump(), {"x": 1, "y": -3.5, "z": 4})
+        self.assertEqual(updated.domain_max.model_dump(), {"x": 7, "y": -0.5, "z": 6})
+        self.assertEqual(saved["domainCenter"], {"x": 4, "y": -2, "z": 5})
+
+    def test_transform_is_persisted_and_upload_is_preserved_as_raw_stl(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manager = ProjectManager(Path(temporary_directory))
+            project = manager.create_project(
+                ProjectCreateRequest(name="transformed-case")
+            )
+            manager.update_project(
+                project.id,
+                ProjectUpdateRequest(
+                    modelTransform=ModelTransform(
+                        position=Point3D(x=3, y=4, z=5),
+                        rotation=Point3D(x=0, y=0, z=90),
+                        scale=Scale3D(x=2, y=2, z=2),
+                    )
+                ),
+            )
+            raw_stl = (
+                b"Triangle fixture".ljust(80, b"\0")
+                + struct.pack("<I", 1)
+                + struct.pack(
+                    "<12fH",
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                )
+            )
+            uploaded = manager.save_geometry(
+                project.id,
+                "triangle.stl",
+                io.BytesIO(raw_stl),
+            )
+            case_dir = Path(project.path)
+            raw_path = case_dir / "constant" / "triSurface" / "raw_triangle.stl"
+            baked_path = case_dir / "constant" / "triSurface" / "triangle.stl"
+            response_mesh_path = manager.get_geometry_path(
+                project.id,
+                "triangle.stl",
+            )
+            saved_config = json.loads(
+                (case_dir / "case_config.json").read_text(encoding="utf-8")
+            )
+            surface_features = (
+                case_dir / "system" / "surfaceFeaturesDict"
+            ).read_text()
+            snappy_dict = (
+                case_dir / "system" / "snappyHexMeshDict"
+            ).read_text()
+            baked_bytes = baked_path.read_bytes()
+
+            self.assertEqual(uploaded.model_transform.scale.x, 2)
+            self.assertEqual(raw_path.read_bytes(), raw_stl)
+            self.assertNotEqual(baked_bytes, raw_stl)
+            self.assertEqual(response_mesh_path, raw_path)
+            self.assertEqual(saved_config["modelTransform"]["position"]["x"], 3)
+            self.assertIn('"triangle.stl"', surface_features)
+            self.assertIn('file "triangle.stl";', snappy_dict)
+            baked_path.write_bytes(b"stale transformed data")
+            manager.prepare_case(project.id)
+            self.assertEqual(baked_path.read_bytes(), baked_bytes)
 
 
 if __name__ == "__main__":

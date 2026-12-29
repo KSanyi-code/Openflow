@@ -66,6 +66,22 @@ class Point3D(BaseModel):
     z: float = Field(allow_inf_nan=False)
 
 
+class Scale3D(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    x: float = Field(default=1, gt=0, allow_inf_nan=False)
+    y: float = Field(default=1, gt=0, allow_inf_nan=False)
+    z: float = Field(default=1, gt=0, allow_inf_nan=False)
+
+
+class ModelTransform(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    position: Point3D = Field(default_factory=lambda: Point3D(x=0, y=0, z=0))
+    rotation: Point3D = Field(default_factory=lambda: Point3D(x=0, y=0, z=0))
+    scale: Scale3D = Field(default_factory=Scale3D)
+
+
 class DomainDimensions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -160,6 +176,14 @@ class ProjectConfig(BaseModel):
     end_time: int = Field(default=1000, alias="endTime", ge=1, le=1_000_000_000)
     domain_min: Point3D = Field(alias="domainMin")
     domain_max: Point3D = Field(alias="domainMax")
+    domain_center: Point3D = Field(
+        default_factory=lambda: Point3D(x=0, y=0, z=0),
+        alias="domainCenter",
+    )
+    model_transform: ModelTransform = Field(
+        default_factory=ModelTransform,
+        alias="modelTransform",
+    )
     mesh_resolution_preset: MeshResolutionPreset = Field(
         default=MeshResolutionPreset.MEDIUM,
         alias="meshResolutionPreset",
@@ -256,6 +280,26 @@ class ProjectConfig(BaseModel):
 
             minimum = values.get("domainMin", values.get("domain_min"))
             maximum = values.get("domainMax", values.get("domain_max"))
+            center_keys = ("domainCenter", "domain_center")
+            if not any(key in values for key in center_keys):
+                if minimum is not None and maximum is not None:
+                    def coordinate(point: object, axis: str) -> float | None:
+                        if isinstance(point, dict):
+                            value = point.get(axis)
+                        else:
+                            value = getattr(point, axis, None)
+                        return value if isinstance(value, (int, float)) else None
+
+                    center: dict[str, float] = {}
+                    for axis in ("x", "y", "z"):
+                        low = coordinate(minimum, axis)
+                        high = coordinate(maximum, axis)
+                        if low is None or high is None:
+                            center.clear()
+                            break
+                        center[axis] = (low + high) / 2
+                    if center:
+                        values["domainCenter"] = center
             legacy_density_value = legacy_density
             for axis, cell_key, snake_key in (
                 ("x", "cellsX", "cells_x"),
@@ -301,6 +345,17 @@ class ProjectConfig(BaseModel):
         for axis in ("x", "y", "z"):
             if getattr(self.domain_max, axis) <= getattr(self.domain_min, axis):
                 raise ValueError(f"domainMax.{axis} must be greater than domainMin.{axis}")
+        dimensions = self.domain_dimensions
+        self.domain_min = Point3D(
+            x=self.domain_center.x - dimensions.x / 2,
+            y=self.domain_center.y - dimensions.y / 2,
+            z=self.domain_center.z - dimensions.z / 2,
+        )
+        self.domain_max = Point3D(
+            x=self.domain_center.x + dimensions.x / 2,
+            y=self.domain_center.y + dimensions.y / 2,
+            z=self.domain_center.z + dimensions.z / 2,
+        )
         if self.mesh_resolution_preset is not MeshResolutionPreset.CUSTOM:
             self.base_cell_size = MESH_RESOLUTION_BASE_CELL_SIZES[
                 self.mesh_resolution_preset
@@ -326,6 +381,11 @@ class ProjectUpdateRequest(BaseModel):
     domain: DomainDimensions | None = None
     domain_min: Point3D | None = Field(default=None, alias="domainMin")
     domain_max: Point3D | None = Field(default=None, alias="domainMax")
+    domain_center: Point3D | None = Field(default=None, alias="domainCenter")
+    model_transform: ModelTransform | None = Field(
+        default=None,
+        alias="modelTransform",
+    )
     mesh_url: str | None = Field(default=None, alias="meshUrl", max_length=2_000)
     boundary_conditions: BoundaryMap | None = Field(
         default=None,
@@ -430,6 +490,8 @@ class ProjectResponse(BaseModel):
     domain: DomainDimensions
     domain_min: Point3D = Field(alias="domainMin")
     domain_max: Point3D = Field(alias="domainMax")
+    domain_center: Point3D = Field(alias="domainCenter")
+    model_transform: ModelTransform = Field(alias="modelTransform")
     mesh_resolution_preset: MeshResolutionPreset = Field(alias="meshResolutionPreset")
     base_cell_size: float = Field(alias="baseCellSize")
     cells_x: int = Field(alias="cellsX")

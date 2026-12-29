@@ -36,6 +36,18 @@ export interface DomainDimensions {
   z: number;
 }
 
+export interface DomainCenter {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface ModelTransform {
+  position: DomainCenter;
+  rotation: DomainCenter;
+  scale: DomainCenter;
+}
+
 export type BoundaryConditionMap = Partial<
   Record<DomainFace, BoundaryCondition>
 >;
@@ -58,6 +70,8 @@ export interface Project {
   surfaceRefinementLevel: number;
   meshUrl?: string;
   domain?: DomainDimensions;
+  domainCenter?: DomainCenter;
+  modelTransform?: ModelTransform;
   boundaryConditions?: BoundaryConditionMap;
 }
 

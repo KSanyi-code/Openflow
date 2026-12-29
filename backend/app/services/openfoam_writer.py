@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import os
+import math
+import shutil
+import struct
+import tempfile
 from pathlib import Path
 
 from ..schemas import (
@@ -8,6 +12,7 @@ from ..schemas import (
     BoundaryConditionType,
     DomainFace,
     FlowRegime,
+    ModelTransform,
     ProjectConfig,
 )
 
@@ -53,17 +58,25 @@ def _patch_type(condition: BoundaryCondition) -> str:
 
 
 def _domain_vertices(config: ProjectConfig) -> list[tuple[float, float, float]]:
-    low = config.domain_min
-    high = config.domain_max
+    dimensions = config.domain_dimensions
+    center = config.domain_center
+    low = {
+        axis: getattr(center, axis) - getattr(dimensions, axis) / 2
+        for axis in ("x", "y", "z")
+    }
+    high = {
+        axis: getattr(center, axis) + getattr(dimensions, axis) / 2
+        for axis in ("x", "y", "z")
+    }
     return [
-        (low.x, low.y, low.z),
-        (high.x, low.y, low.z),
-        (high.x, high.y, low.z),
-        (low.x, high.y, low.z),
-        (low.x, low.y, high.z),
-        (high.x, low.y, high.z),
-        (high.x, high.y, high.z),
-        (low.x, high.y, high.z),
+        (low["x"], low["y"], low["z"]),
+        (high["x"], low["y"], low["z"]),
+        (high["x"], high["y"], low["z"]),
+        (low["x"], high["y"], low["z"]),
+        (low["x"], low["y"], high["z"]),
+        (high["x"], low["y"], high["z"]),
+        (high["x"], high["y"], high["z"]),
+        (low["x"], high["y"], high["z"]),
     ]
 
 
@@ -772,16 +785,16 @@ def _write_snappy_dict(
     if mesh_path.name != mesh_filename or '"' in mesh_filename:
         raise ValueError("Mesh filename is not safe for an OpenFOAM dictionary")
 
-    low = config.domain_min
+    center = config.domain_center
     dimensions = config.domain_dimensions
     offsets = [
         min(getattr(dimensions, axis) * 0.05, getattr(dimensions, axis) / 2)
         for axis in ("x", "y", "z")
     ]
     inside_point = (
-        low.x + offsets[0],
-        low.y + offsets[1],
-        low.z + offsets[2],
+        center.x - dimensions.x / 2 + offsets[0],
+        center.y + dimensions.y / 2 - offsets[1],
+        center.z + dimensions.z / 2 - offsets[2],
     )
     feature_name = f"{mesh_path.stem}.eMesh"
     content = _foam_header("system", "snappyHexMeshDict", "dictionary") + f"""#includeEtc "caseDicts/mesh/generation/snappyHexMeshDict.cfg"
@@ -860,6 +873,178 @@ def _write_mesh_quality_dict(case_dir: Path) -> None:
     _write(case_dir / "system" / "meshQualityDict", content)
 
 
+def _transform_point(
+    vertex: tuple[float, float, float],
+    transform: ModelTransform,
+) -> tuple[float, float, float]:
+    x = vertex[0] * transform.scale.x
+    y = vertex[1] * transform.scale.y
+    z = vertex[2] * transform.scale.z
+
+    rx, ry, rz = (
+        math.radians(transform.rotation.x),
+        math.radians(transform.rotation.y),
+        math.radians(transform.rotation.z),
+    )
+    cos_x, sin_x = math.cos(rx), math.sin(rx)
+    cos_y, sin_y = math.cos(ry), math.sin(ry)
+    cos_z, sin_z = math.cos(rz), math.sin(rz)
+
+    rotated_x = x * cos_z - y * sin_z
+    rotated_y = x * sin_z + y * cos_z
+    rotated_z = z
+    x = rotated_x * cos_y + rotated_z * sin_y
+    rotated_z = -rotated_x * sin_y + rotated_z * cos_y
+    y = rotated_y * cos_x - rotated_z * sin_x
+    z = rotated_y * sin_x + rotated_z * cos_x
+
+    return (
+        x + transform.position.x,
+        y + transform.position.y,
+        z + transform.position.z,
+    )
+
+
+def _triangle_normal(
+    vertices: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ],
+) -> tuple[float, float, float]:
+    first, second, third = vertices
+    edge_a = tuple(second[index] - first[index] for index in range(3))
+    edge_b = tuple(third[index] - first[index] for index in range(3))
+    normal = (
+        edge_a[1] * edge_b[2] - edge_a[2] * edge_b[1],
+        edge_a[2] * edge_b[0] - edge_a[0] * edge_b[2],
+        edge_a[0] * edge_b[1] - edge_a[1] * edge_b[0],
+    )
+    length = math.sqrt(sum(component * component for component in normal))
+    if length == 0:
+        return (0.0, 0.0, 0.0)
+    return tuple(component / length for component in normal)
+
+
+def _write_transformed_triangle(
+    output,
+    vertices: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ],
+    transform: ModelTransform,
+) -> None:
+    transformed = tuple(_transform_point(vertex, transform) for vertex in vertices)
+    normal = _triangle_normal(transformed)
+    output.write(
+        struct.pack(
+            "<12fH",
+            *normal,
+            *transformed[0],
+            *transformed[1],
+            *transformed[2],
+            0,
+        )
+    )
+
+
+def _transform_binary_stl(
+    raw_path: Path,
+    output,
+    triangle_count: int,
+    transform: ModelTransform,
+) -> None:
+    with raw_path.open("rb") as source:
+        source.seek(84)
+        for _ in range(triangle_count):
+            facet = source.read(50)
+            if len(facet) != 50:
+                raise ValueError(f"Binary STL is truncated: {raw_path}")
+            values = struct.unpack("<12fH", facet)
+            vertices = (
+                (values[3], values[4], values[5]),
+                (values[6], values[7], values[8]),
+                (values[9], values[10], values[11]),
+            )
+            _write_transformed_triangle(output, vertices, transform)
+
+
+def _ascii_vertices(raw_path: Path):
+    with raw_path.open("r", encoding="ascii", errors="strict") as source:
+        for line in source:
+            parts = line.split()
+            if parts and parts[0].lower() == "vertex":
+                if len(parts) != 4:
+                    raise ValueError(f"Invalid vertex record in ASCII STL: {raw_path}")
+                try:
+                    yield tuple(float(value) for value in parts[1:])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid vertex coordinate in ASCII STL: {raw_path}"
+                    ) from exc
+
+
+def _transform_ascii_stl(
+    raw_path: Path,
+    output,
+    triangle_count: int,
+    transform: ModelTransform,
+) -> None:
+    vertices = iter(_ascii_vertices(raw_path))
+    for _ in range(triangle_count):
+        triangle = tuple(next(vertices) for _ in range(3))
+        _write_transformed_triangle(output, triangle, transform)
+
+
+def transform_stl(
+    raw_path: Path,
+    output_path: Path,
+    transform: ModelTransform,
+) -> None:
+    size = raw_path.stat().st_size
+    with raw_path.open("rb") as source:
+        header = source.read(84)
+    is_binary = False
+    triangle_count = 0
+    if len(header) == 84:
+        triangle_count = struct.unpack("<I", header[80:84])[0]
+        is_binary = size == 84 + triangle_count * 50
+
+    if not is_binary:
+        vertex_count = sum(1 for _ in _ascii_vertices(raw_path))
+        if vertex_count == 0 or vertex_count % 3:
+            raise ValueError(f"ASCII STL has an invalid vertex count: {raw_path}")
+        triangle_count = vertex_count // 3
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output:
+            temporary_path = Path(output.name)
+            if is_binary:
+                output.write(header[:80])
+            else:
+                output.write(b"OpenFlow transformed STL".ljust(80, b"\0"))
+            output.write(struct.pack("<I", triangle_count))
+            if is_binary:
+                _transform_binary_stl(raw_path, output, triangle_count, transform)
+            else:
+                _transform_ascii_stl(raw_path, output, triangle_count, transform)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 def generate_case(case_dir: Path, config: ProjectConfig) -> None:
     """Write the OpenFOAM 14 case dictionaries and initial solution fields."""
     for directory in ("0", "system", "constant", "constant/triSurface"):
@@ -868,10 +1053,14 @@ def generate_case(case_dir: Path, config: ProjectConfig) -> None:
     mesh_present = False
     if config.mesh_file:
         mesh_path = case_dir / "constant" / "triSurface" / config.mesh_file
-        if not mesh_path.is_file():
+        raw_mesh_path = mesh_path.with_name(f"raw_{mesh_path.name}")
+        if not mesh_path.is_file() and not raw_mesh_path.is_file():
             raise FileNotFoundError(f"Configured STL mesh not found: {mesh_path}")
         if mesh_path.suffix.lower() != ".stl":
             raise ValueError("Only STL meshes are supported")
+        if not raw_mesh_path.is_file():
+            shutil.copyfile(mesh_path, raw_mesh_path)
+        transform_stl(raw_mesh_path, mesh_path, config.model_transform)
         mesh_present = True
         _write_surface_features(case_dir, mesh_path.name)
         _write_snappy_dict(case_dir, config, mesh_path.name)

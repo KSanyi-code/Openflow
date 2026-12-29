@@ -147,7 +147,10 @@ OpenFlow accepts `.stl` files and stores uploads in the case's
 3. In **Boundaries**, set the computational domain around the model. Leave
    space upstream, downstream, and to the sides so the flow is not constrained
    by the domain boundary. The domain box and dimensions update in the
-   viewport.
+   viewport. STL coordinates are displayed without recentering; use
+   **Fit & Center on Model** to derive a matching domain with two model lengths
+   upstream and four downstream, then adjust the Domain Center coordinates if
+   needed.
 4. Choose a mesh resolution preset. Coarse uses a 0.2 m base cell size; Medium
    0.1 m; Fine 0.05 m; Ultra 0.025 m. Counts are estimated from domain length
    divided by base cell size. You can edit `Nx`, `Ny`, and `Nz` directly; doing

@@ -1,5 +1,13 @@
-import { Component, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Canvas, useLoader } from '@react-three/fiber';
+import {
+  Component,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { Canvas, useLoader, useThree } from '@react-three/fiber';
 import {
   GizmoHelper,
   GizmoViewport,
@@ -7,8 +15,17 @@ import {
   Html,
   OrbitControls,
 } from '@react-three/drei';
-import { BoxGeometry, DoubleSide, EdgesGeometry } from 'three';
+import {
+  BoxGeometry,
+  DoubleSide,
+  EdgesGeometry,
+  Euler,
+  Matrix4,
+  Quaternion,
+  Vector3,
+} from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import {
   Activity,
   ArrowLeft,
@@ -21,6 +38,7 @@ import {
   Layers3,
   LoaderCircle,
   Play,
+  RotateCcw,
   Save,
   Server,
   SlidersHorizontal,
@@ -38,10 +56,12 @@ import {
   type BoundaryCondition,
   type BoundaryConditionType,
   type BoundaryConditionMap,
+  type DomainCenter,
   type DomainDimensions,
   type DomainFace,
   type FlowRegime,
   type MeshResolutionPreset,
+  type ModelTransform,
   type Project,
   type SolverJob,
   type SolverJobStatus,
@@ -102,11 +122,13 @@ function calculateCellCounts(
 
 function DomainBox({
   domain,
+  center,
   selectedFace,
   wireframe,
   onFaceSelect,
 }: {
   domain: DomainDimensions;
+  center: DomainCenter;
   selectedFace: DomainFace | null;
   wireframe: boolean;
   onFaceSelect?: (face: DomainFace) => void;
@@ -126,7 +148,7 @@ function DomainBox({
   );
 
   return (
-    <group>
+    <group position={[center.x, center.y, center.z]}>
       <mesh
         geometry={box}
         onPointerDown={(event) => {
@@ -224,19 +246,14 @@ function StlModel({
 }) {
   const loadedGeometry = useLoader(STLLoader, url);
   const geometry = useMemo(() => {
-    const centered = loadedGeometry.clone();
-    centered.computeBoundingBox();
-    const bounds = centered.boundingBox;
+    const rawGeometry = loadedGeometry.clone();
+    rawGeometry.computeBoundingBox();
+    const bounds = rawGeometry.boundingBox;
     if (!bounds) {
-      centered.dispose();
+      rawGeometry.dispose();
       throw new Error('The STL file does not contain a valid mesh.');
     }
-    centered.translate(
-      -(bounds.min.x + bounds.max.x) / 2,
-      -(bounds.min.y + bounds.max.y) / 2,
-      -(bounds.min.z + bounds.max.z) / 2,
-    );
-    return centered;
+    return rawGeometry;
   }, [loadedGeometry]);
 
   useEffect(() => () => geometry.dispose(), [geometry]);
@@ -255,6 +272,8 @@ function StlModel({
 
 function Viewport({
   domain,
+  domainCenter,
+  modelTransform,
   meshUrl,
   selectedFace,
   wireframe,
@@ -263,6 +282,8 @@ function Viewport({
   onFaceSelect,
 }: {
   domain: DomainDimensions;
+  domainCenter: DomainCenter;
+  modelTransform: ModelTransform;
   meshUrl: string;
   selectedFace: DomainFace | null;
   wireframe: boolean;
@@ -271,11 +292,11 @@ function Viewport({
   onFaceSelect?: (face: DomainFace) => void;
 }) {
   const [camera] = useState(() => ({
-    position: [domain.x * 1.25, domain.y * 1.15, domain.z * 1.55] as [
-      number,
-      number,
-      number,
-    ],
+    position: [
+      domainCenter.x + domain.x * 1.25,
+      domainCenter.y + domain.y * 1.15,
+      domainCenter.z + domain.z * 1.55,
+    ] as [number, number, number],
     up: [0, 0, 1] as [number, number, number],
     fov: 42,
     near: 0.1,
@@ -293,7 +314,11 @@ function Viewport({
       <directionalLight position={[-5, 1, -4]} intensity={0.65} color="#70a9c2" />
       {showGrid && (
         <Grid
-          position={[0, 0, -0.012]}
+          position={[
+            domainCenter.x,
+            domainCenter.y,
+            domainCenter.z - domain.z / 2 - 0.012,
+          ]}
           rotation={[Math.PI / 2, 0, 0]}
           args={[30, 30]}
           cellSize={0.25}
@@ -307,6 +332,7 @@ function Viewport({
       )}
       <DomainBox
         domain={domain}
+        center={domainCenter}
         selectedFace={selectedFace}
         wireframe={wireframe}
         onFaceSelect={onFaceSelect}
@@ -314,13 +340,30 @@ function Viewport({
       {meshUrl && (
         <Suspense fallback={null}>
           <MeshErrorBoundary key={meshUrl} meshUrl={meshUrl}>
-            <group>
+            <group
+              position={[
+                modelTransform.position.x,
+                modelTransform.position.y,
+                modelTransform.position.z,
+              ]}
+              rotation={[
+                (modelTransform.rotation.x * Math.PI) / 180,
+                (modelTransform.rotation.y * Math.PI) / 180,
+                (modelTransform.rotation.z * Math.PI) / 180,
+                'XYZ',
+              ]}
+              scale={[
+                modelTransform.scale.x,
+                modelTransform.scale.y,
+                modelTransform.scale.z,
+              ]}
+            >
               <StlModel url={meshUrl} />
             </group>
           </MeshErrorBoundary>
         </Suspense>
       )}
-      <OrbitControls makeDefault enableDamping dampingFactor={0.08} />
+      <DomainOrbitControls center={domainCenter} />
       {showAxes && (
         <GizmoHelper alignment="bottom-right" margin={[76, 76]}>
           <GizmoViewport
@@ -330,6 +373,40 @@ function Viewport({
         </GizmoHelper>
       )}
     </Canvas>
+  );
+}
+
+function DomainOrbitControls({ center }: { center: DomainCenter }) {
+  const controls = useRef<OrbitControlsImpl>(null);
+  const camera = useThree((state) => state.camera);
+  const previousCenter = useRef(
+    new Vector3(center.x, center.y, center.z),
+  );
+  const initialTarget = useRef<[number, number, number]>([
+    center.x,
+    center.y,
+    center.z,
+  ]);
+
+  useEffect(() => {
+    const nextCenter = new Vector3(center.x, center.y, center.z);
+    const delta = nextCenter.clone().sub(previousCenter.current);
+    camera.position.add(delta);
+    if (controls.current) {
+      controls.current.target.add(delta);
+      controls.current.update();
+    }
+    previousCenter.current.copy(nextCenter);
+  }, [camera, center.x, center.y, center.z]);
+
+  return (
+    <OrbitControls
+      ref={controls}
+      target={initialTarget.current}
+      makeDefault
+      enableDamping
+      dampingFactor={0.08}
+    />
   );
 }
 
@@ -368,10 +445,12 @@ function NumberField({
   label,
   value,
   onChange,
+  allowNegative = false,
 }: {
   label: string;
   value: number;
   onChange: (value: number) => void;
+  allowNegative?: boolean;
 }) {
   return (
     <label className="block">
@@ -381,7 +460,7 @@ function NumberField({
       <div className="flex h-9 items-center rounded border border-[#303741] bg-[#0c0f13] focus-within:border-cyan-800">
         <input
           type="number"
-          min="0.01"
+          min={allowNegative ? undefined : 0.01}
           step="0.1"
           value={value}
           onChange={(event) => onChange(Number(event.target.value))}
@@ -463,6 +542,20 @@ export function WorkspacePage({
   const [domain, setDomain] = useState<DomainDimensions>(
     project.domain ?? { x: 12, y: 4, z: 4 },
   );
+  const [domainCenter, setDomainCenter] = useState<DomainCenter>(
+    project.domainCenter ?? { x: 0, y: 0, z: 0 },
+  );
+  const [modelTransform, setModelTransform] = useState<ModelTransform>(
+    project.modelTransform ?? {
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    },
+  );
+  const [uniformScaleLocked, setUniformScaleLocked] = useState(
+    modelTransform.scale.x === modelTransform.scale.y &&
+      modelTransform.scale.y === modelTransform.scale.z,
+  );
   const [meshUrl, setMeshUrl] = useState(project.meshUrl ?? '');
   const [conditions, setConditions] = useState<BoundaryConditionMap>(
     project.boundaryConditions ?? {},
@@ -499,6 +592,7 @@ export function WorkspacePage({
   const [saved, setSaved] = useState(Boolean(project.domain));
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [fittingDomain, setFittingDomain] = useState(false);
   const [solverJob, setSolverJob] = useState<SolverJob | null>(null);
   const [solverJobStatus, setSolverJobStatus] = useState<SolverJobStatus | null>(
     null,
@@ -570,6 +664,117 @@ export function WorkspacePage({
     }
     setCaseStatus('ready');
     setSaved(false);
+  }
+
+  function updateDomainCenter(axis: keyof DomainCenter, value: number) {
+    setDomainCenter((current) => ({ ...current, [axis]: value }));
+    setCaseStatus('ready');
+    setSaved(false);
+  }
+
+  function updateModelTransform(
+    component: 'position' | 'rotation' | 'scale',
+    axis: keyof DomainCenter,
+    value: number,
+  ) {
+    setModelTransform((current) => {
+      const updatedComponent =
+        component === 'scale' && uniformScaleLocked
+          ? { x: value, y: value, z: value }
+          : { ...current[component], [axis]: value };
+      return { ...current, [component]: updatedComponent };
+    });
+    setCaseStatus('ready');
+    setSaved(false);
+  }
+
+  function resetModelTransform() {
+    setModelTransform({
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    });
+    setUniformScaleLocked(true);
+    setCaseStatus('ready');
+    setSaved(false);
+  }
+
+  async function fitAndCenterOnModel() {
+    if (!meshUrl.trim()) {
+      setError('Load an STL mesh before fitting the domain.');
+      return;
+    }
+
+    setFittingDomain(true);
+    setError(null);
+    let geometry: ReturnType<STLLoader['parse']> | undefined;
+    try {
+      const loader = new STLLoader();
+      geometry = await loader.loadAsync(resolveApiUrl(meshUrl.trim()));
+      const rotation = new Euler(
+        (modelTransform.rotation.x * Math.PI) / 180,
+        (modelTransform.rotation.y * Math.PI) / 180,
+        (modelTransform.rotation.z * Math.PI) / 180,
+        'XYZ',
+      );
+      geometry.applyMatrix4(
+        new Matrix4().compose(
+          new Vector3(
+            modelTransform.position.x,
+            modelTransform.position.y,
+            modelTransform.position.z,
+          ),
+          new Quaternion().setFromEuler(rotation),
+          new Vector3(
+            modelTransform.scale.x,
+            modelTransform.scale.y,
+            modelTransform.scale.z,
+          ),
+        ),
+      );
+      geometry.computeBoundingBox();
+      const bounds = geometry.boundingBox;
+      if (!bounds) {
+        throw new Error('The STL file does not contain a valid mesh.');
+      }
+
+      const modelLength = bounds.max.x - bounds.min.x;
+      const modelWidth = bounds.max.y - bounds.min.y;
+      const modelHeight = bounds.max.z - bounds.min.z;
+      if (modelLength <= 0) {
+        throw new Error('The STL must have a positive extent along the X axis.');
+      }
+
+      const sidePadding = Math.max(modelLength * 0.1, 0.25);
+      const widthPadding = Math.max(modelWidth * 0.5, sidePadding);
+      const heightPadding = Math.max(modelHeight * 0.5, sidePadding);
+      const fittedDomain = {
+        x: modelLength * 7,
+        y: Math.max(modelWidth + widthPadding * 2, 2 * sidePadding),
+        z: Math.max(modelHeight + heightPadding * 2, 2 * sidePadding),
+      };
+      const fittedCenter = {
+        x: (bounds.min.x - 2 * modelLength + bounds.max.x + 4 * modelLength) / 2,
+        y: (bounds.min.y + bounds.max.y) / 2,
+        z: (bounds.min.z + bounds.max.z) / 2,
+      };
+
+      setDomain(fittedDomain);
+      setDomainCenter(fittedCenter);
+      if (meshResolutionPreset !== 'custom') {
+        const counts = calculateCellCounts(fittedDomain, baseCellSize);
+        setCellsX(counts.cellsX);
+        setCellsY(counts.cellsY);
+        setCellsZ(counts.cellsZ);
+      }
+      setCaseStatus('ready');
+      setSaved(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to fit domain to STL.');
+    } finally {
+      geometry?.dispose();
+      setFittingDomain(false);
+    }
   }
 
   function selectMeshResolution(preset: MeshResolutionPreset) {
@@ -657,6 +862,20 @@ export function WorkspacePage({
       setError('Domain dimensions must be greater than zero.');
       return;
     }
+    if (Object.values(domainCenter).some((value) => !Number.isFinite(value))) {
+      setError('Domain center coordinates must be finite numbers.');
+      return;
+    }
+    if (
+      Object.values(modelTransform.position).some((value) => !Number.isFinite(value)) ||
+      Object.values(modelTransform.rotation).some((value) => !Number.isFinite(value)) ||
+      Object.values(modelTransform.scale).some(
+        (value) => !Number.isFinite(value) || value <= 0,
+      )
+    ) {
+      setError('Model transform values must be finite and scale values must be positive.');
+      return;
+    }
     if (!Number.isFinite(kinematicViscosity) || kinematicViscosity <= 0) {
       setError('Kinematic viscosity must be greater than zero.');
       return;
@@ -708,6 +927,8 @@ export function WorkspacePage({
     try {
       const updated = await projectsApi.update(project.id, {
         domain,
+        domainCenter,
+        modelTransform,
         meshUrl,
         boundaryConditions: conditions,
         kinematicViscosity,
@@ -924,6 +1145,92 @@ export function WorkspacePage({
                     </p>
                   </div>
                   <div className="border-t border-[#252b32] pt-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <PanelHeading
+                        icon={<Axis3D size={13} />}
+                        title="Model transform"
+                      />
+                      <button
+                        type="button"
+                        onClick={resetModelTransform}
+                        className="inline-flex h-7 items-center gap-1 rounded border border-[#303741] px-2 text-[9px] text-slate-400 transition hover:border-cyan-800 hover:text-cyan-200"
+                      >
+                        <RotateCcw size={11} />
+                        Reset Transform
+                      </button>
+                    </div>
+                    {(
+                      [
+                        ['position', 'Position', 'm'],
+                        ['rotation', 'Rotation', 'deg'],
+                        ['scale', 'Scale', '×'],
+                      ] as const
+                    ).map(([component, label, unit]) => (
+                      <div className="mt-3" key={component}>
+                        <div className="mb-1.5 flex items-center justify-between">
+                          <span className="text-[9px] font-medium uppercase tracking-wider text-slate-500">
+                            {label}
+                          </span>
+                          {component === 'scale' && (
+                            <label className="flex cursor-pointer items-center gap-1.5 text-[9px] text-slate-500">
+                              <input
+                                type="checkbox"
+                                checked={uniformScaleLocked}
+                                onChange={(event) => {
+                                  const locked = event.target.checked;
+                                  setUniformScaleLocked(locked);
+                                  if (locked) {
+                                    const uniform = modelTransform.scale.x;
+                                    setModelTransform((current) => ({
+                                      ...current,
+                                      scale: {
+                                        x: uniform,
+                                        y: uniform,
+                                        z: uniform,
+                                      },
+                                    }));
+                                  }
+                                  setCaseStatus('ready');
+                                  setSaved(false);
+                                }}
+                                className="accent-cyan-500"
+                              />
+                              Lock uniform scale
+                            </label>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                          {(['x', 'y', 'z'] as const).map((axis) => (
+                            <label className="block" key={axis}>
+                              <span className="mb-1 block mono text-[9px] uppercase text-slate-600">
+                                {axis}
+                              </span>
+                              <div className="flex h-8 items-center rounded border border-[#303741] bg-[#0c0f13] focus-within:border-cyan-800">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min={component === 'scale' ? '0.000001' : undefined}
+                                  value={modelTransform[component][axis]}
+                                  onChange={(event) =>
+                                    updateModelTransform(
+                                      component,
+                                      axis,
+                                      Number(event.target.value),
+                                    )
+                                  }
+                                  className="mono min-w-0 flex-1 bg-transparent px-2 text-[10px] text-slate-200 outline-none"
+                                />
+                                <span className="mono pr-1.5 text-[8px] text-slate-600">
+                                  {unit}
+                                </span>
+                              </div>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="border-t border-[#252b32] pt-4">
                     <PanelHeading icon={<Square size={13} />} title="Domain size" />
                     <div className="mt-3 grid grid-cols-3 gap-2">
                       <NumberField
@@ -979,6 +1286,48 @@ export function WorkspacePage({
                         value={domain.z}
                         onChange={(value) => updateDomain('z', value)}
                       />
+                    </div>
+                    <div className="mt-4 border-t border-[#252b32] pt-4">
+                      <PanelHeading
+                        icon={<Crosshair size={13} />}
+                        title="Domain center"
+                      />
+                      <div className="mt-3 grid grid-cols-3 gap-2">
+                        <NumberField
+                          label="Center X"
+                          value={domainCenter.x}
+                          allowNegative
+                          onChange={(value) => updateDomainCenter('x', value)}
+                        />
+                        <NumberField
+                          label="Center Y"
+                          value={domainCenter.y}
+                          allowNegative
+                          onChange={(value) => updateDomainCenter('y', value)}
+                        />
+                        <NumberField
+                          label="Center Z"
+                          value={domainCenter.z}
+                          allowNegative
+                          onChange={(value) => updateDomainCenter('z', value)}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void fitAndCenterOnModel()}
+                        disabled={!meshUrl.trim() || fittingDomain}
+                        className="mt-3 flex h-9 w-full items-center justify-center gap-2 rounded border border-cyan-800/80 bg-cyan-950/30 text-[10px] font-medium text-cyan-200 transition hover:bg-cyan-900/40 disabled:cursor-not-allowed disabled:border-[#303741] disabled:bg-[#11161b] disabled:text-slate-600"
+                      >
+                        {fittingDomain ? (
+                          <LoaderCircle size={13} className="animate-spin" />
+                        ) : (
+                          <Crosshair size={13} />
+                        )}
+                        {fittingDomain ? 'Fitting domain…' : 'Fit & Center on Model'}
+                      </button>
+                      <p className="mt-2 text-[9px] leading-4 text-slate-600">
+                        Fits X bounds with 2 model lengths upstream and 4 downstream.
+                      </p>
                     </div>
                   </div>
                   <div className="border-t border-[#252b32] pt-4">
@@ -1439,6 +1788,8 @@ export function WorkspacePage({
           <div className="relative min-h-0 flex-1">
             <Viewport
               domain={domain}
+              domainCenter={domainCenter}
+              modelTransform={modelTransform}
               meshUrl={meshUrl.trim() ? resolveApiUrl(meshUrl.trim()) : ''}
               selectedFace={section === 'Boundary Conditions' ? selectedFace : null}
               wireframe={wireframe}

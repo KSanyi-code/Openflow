@@ -99,6 +99,12 @@ Project objects have the shape:
   "surfaceRefinementLevel": 2,
   "meshUrl": "/api/projects/case-001/geometry/model.stl",
   "domain": { "x": 12, "y": 4, "z": 4 },
+  "domainCenter": { "x": 0, "y": 0, "z": 0 },
+  "modelTransform": {
+    "position": { "x": 0, "y": 0, "z": 0 },
+    "rotation": { "x": 0, "y": 0, "z": 0 },
+    "scale": { "x": 1, "y": 1, "z": 1 }
+  },
   "boundaryConditions": {
     "minX": {
       "type": "velocity_inlet",
@@ -140,7 +146,8 @@ Mesh presets use base cell sizes of 0.2, 0.1, 0.05, and 0.025 m for coarse,
 medium, fine, and ultra respectively. Cell counts are rounded from domain
 length divided by base cell size (with at least one cell per axis); custom
 counts are saved directly. STL surface refinement levels range from 1 to 4.
-Project `domain` dimensions are positive lengths in meters. Boundary condition
+Project `domain` dimensions are positive lengths in meters, and `domainCenter`
+is the world-space center of those bounds. Boundary condition
 keys are `minX`, `maxX`, `minY`, `maxY`, `minZ`, and `maxZ`; values may be
 typed objects with `type` set to `velocity_inlet`, `pressure_inlet`, `outlet`,
 `wall`, or `symmetry`. Velocity inlets use an inward-normal `velocityMagnitude`
