@@ -386,6 +386,7 @@ class OpenFoamWriterTests(unittest.TestCase):
             control = (case_dir / "system" / "controlDict").read_text()
             schemes = (case_dir / "system" / "fvSchemes").read_text()
             solution = (case_dir / "system" / "fvSolution").read_text()
+            constraints = (case_dir / "system" / "fvConstraints").read_text()
 
         self.assertIn("endTime         1;", control)
         self.assertIn("deltaT          0.001;", control)
@@ -398,10 +399,12 @@ class OpenFoamWriterTests(unittest.TestCase):
         self.assertIn("div(phi,k) bounded Gauss upwind;", schemes)
         self.assertIn("div(phi,omega) bounded Gauss upwind;", schemes)
         self.assertIn("PIMPLE\n{", solution)
-        self.assertIn("nNonOrthogonalCorrectors 1;", solution)
+        self.assertIn("nNonOrthogonalCorrectors 2;", solution)
         self.assertIn("momentumPredictor yes;", solution)
         self.assertIn("solver PCG;", solution)
         self.assertNotIn("solver GAMG;", solution)
+        self.assert_common_mesh_safe_schemes(schemes)
+        self.assertIn("type        limitMag;", constraints)
 
     def test_steady_incompressible_dictionary_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -409,6 +412,7 @@ class OpenFoamWriterTests(unittest.TestCase):
             generate_case(case_dir, make_config(None, end_time=120))
             schemes = (case_dir / "system" / "fvSchemes").read_text()
             solution = (case_dir / "system" / "fvSolution").read_text()
+            constraints = (case_dir / "system" / "fvConstraints").read_text()
 
         self.assertIn("default steadyState;", schemes)
         self.assertIn(
@@ -421,6 +425,15 @@ class OpenFoamWriterTests(unittest.TestCase):
         self.assertIn("pRefValue 0;", solution)
         self.assertIn("solver PCG;", solution)
         self.assertNotIn("solver GAMG;", solution)
+        self.assert_common_mesh_safe_schemes(schemes)
+        self.assertIn("p 0.2;", solution)
+        self.assertIn("U 0.4;", solution)
+        self.assertIn("k 0.5;", solution)
+        self.assertIn("omega 0.5;", solution)
+        self.assertIn("type        limitMag;", constraints)
+        self.assertIn("cellZone    all;", constraints)
+        self.assertIn("field       U;", constraints)
+        self.assertIn("max         200;", constraints)
 
     def test_transient_compressible_uses_fluid_fields_and_removes_steady_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -438,6 +451,7 @@ class OpenFoamWriterTests(unittest.TestCase):
             solution = (case_dir / "system" / "fvSolution").read_text()
             temperature = (case_dir / "0" / "T").read_text()
             alphat = (case_dir / "0" / "alphat").read_text()
+            constraints = (case_dir / "system" / "fvConstraints").read_text()
 
         self.assertIn("solver          fluid;", control)
         self.assertIn("default Euler;", schemes)
@@ -451,6 +465,8 @@ class OpenFoamWriterTests(unittest.TestCase):
         self.assertNotIn("rhoMin", solution)
         self.assertNotIn("rhoMax", solution)
         self.assertFalse((case_dir / "0" / "h").exists())
+        self.assert_common_mesh_safe_schemes(schemes)
+        self.assertIn("type        limitMag;", constraints)
 
     def test_steady_compressible_uses_temperature_guard_and_conservative_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -482,9 +498,9 @@ class OpenFoamWriterTests(unittest.TestCase):
         self.assertIn("max     5000;", system_constraints)
         self.assertIn("cellZone all;", system_constraints)
         self.assertIn("cellZone all;", constraints)
-        self.assertIn("type    limitMag;", system_constraints)
-        self.assertIn("max     1500;", system_constraints)
-        self.assertIn("type    limitMag;", constraints)
+        self.assertIn("type        limitMag;", system_constraints)
+        self.assertIn("max         200;", system_constraints)
+        self.assertIn("type        limitMag;", constraints)
         self.assertIn("field       U;", constraints)
         self.assertIn("cellZone all;", constraints)
         self.assertIn("solver PCG;", solution)
@@ -492,7 +508,7 @@ class OpenFoamWriterTests(unittest.TestCase):
         self.assertNotIn("consistent yes;", solution)
         self.assertIn("nOuterCorrectors 1;", solution)
         self.assertIn("nCorrectors 2;", solution)
-        self.assertIn("nNonOrthogonalCorrectors 1;", solution)
+        self.assertIn("nNonOrthogonalCorrectors 2;", solution)
         self.assertIn("maxCo 0.8;", solution)
         self.assertIn("maxDeltaT 10;", solution)
         self.assertIn("rDeltaTSmoothingCoeff 0.05;", solution)
@@ -513,6 +529,7 @@ class OpenFoamWriterTests(unittest.TestCase):
             )
         self.assertIn("div(phid,p) bounded Gauss upwind;", schemes)
         self.assertIn("default localEuler;", schemes)
+        self.assert_common_mesh_safe_schemes(schemes)
 
     def test_transient_compressible_settings_do_not_get_steady_temperature_guard(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -532,15 +549,54 @@ class OpenFoamWriterTests(unittest.TestCase):
 
         self.assertNotIn("limitTemperature", constraints)
         self.assertNotIn("limitVelocity", constraints)
-        self.assertNotIn("cellZone all;", constraints)
-        self.assertNotIn("limitVelocity", system_constraints)
-        self.assertNotIn("cellZone all;", system_constraints)
+        self.assertIn("type        limitMag;", system_constraints)
+        self.assertIn("cellZone    all;", system_constraints)
         self.assertNotIn("consistent yes;", solution)
         self.assertIn('"(e|h)" 0.7;', solution)
         self.assertIn("p 0.3;", solution)
         self.assertIn("div(phi,U) Gauss linearUpwind grad(U);", schemes)
         self.assertIn("div(phid,p) Gauss upwind;", schemes)
         self.assertIn("default Euler;", schemes)
+        self.assert_common_mesh_safe_schemes(schemes)
+
+    def test_velocity_limit_scales_with_velocity_inlet_for_every_mode(self) -> None:
+        for time_mode in (TimeMode.STEADY, TimeMode.TRANSIENT):
+            for flow_regime in (
+                FlowRegime.INCOMPRESSIBLE,
+                FlowRegime.COMPRESSIBLE,
+            ):
+                with self.subTest(time_mode=time_mode, flow_regime=flow_regime):
+                    with tempfile.TemporaryDirectory() as temporary_directory:
+                        case_dir = Path(temporary_directory)
+                        generate_case(
+                            case_dir,
+                            make_config(
+                                None,
+                                flow_regime=flow_regime,
+                                time_mode=time_mode,
+                                boundary_conditions={
+                                    DomainFace.MIN_X: BoundaryCondition(
+                                        type=BoundaryConditionType.VELOCITY_INLET,
+                                        velocityMagnitude=125,
+                                    ),
+                                },
+                            ),
+                        )
+                        constraints = (
+                            case_dir / "system" / "fvConstraints"
+                        ).read_text()
+
+                    self.assertIn("type        limitMag;", constraints)
+                    self.assertIn("cellZone    all;", constraints)
+                    self.assertIn("field       U;", constraints)
+                    self.assertIn("max         375;", constraints)
+
+    def assert_common_mesh_safe_schemes(self, schemes: str) -> None:
+        self.assertIn("default         cellLimited Gauss linear 1;", schemes)
+        self.assertIn("grad(U)         cellLimited Gauss linear 1;", schemes)
+        self.assertIn("grad(p)         cellLimited Gauss linear 1;", schemes)
+        self.assertIn("default Gauss linear limited 0.5;", schemes)
+        self.assertIn("default limited 0.5;", schemes)
 
     def test_turbulence_fields_use_positive_initial_values_and_wall_functions(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

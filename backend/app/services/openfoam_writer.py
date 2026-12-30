@@ -184,6 +184,8 @@ def _write_fv_schemes(case_dir: Path, config: ProjectConfig) -> None:
     is_steady = config.time_mode is TimeMode.STEADY
     is_compressible = config.flow_regime is FlowRegime.COMPRESSIBLE
     is_steady_compressible = is_steady and is_compressible
+    is_steady_incompressible = is_steady and not is_compressible
+    is_steady_incompressible = is_steady and not is_compressible
     transient = not is_steady
     compressible = is_compressible
     ddt_scheme = (
@@ -230,11 +232,9 @@ def _write_fv_schemes(case_dir: Path, config: ProjectConfig) -> None:
 
 gradSchemes
 {{
-    default Gauss linear;
-    limited cellLimited Gauss linear 1;
-    grad(U) $limited;
-    grad(k) $limited;
-    grad(omega) $limited;
+    default         cellLimited Gauss linear 1;
+    grad(U)         cellLimited Gauss linear 1;
+    grad(p)         cellLimited Gauss linear 1;
 }}
 
 divSchemes
@@ -248,7 +248,7 @@ divSchemes
 
 laplacianSchemes
 {{
-    default Gauss linear corrected;
+    default Gauss linear limited 0.5;
 }}
 
 interpolationSchemes
@@ -258,7 +258,7 @@ interpolationSchemes
 
 snGradSchemes
 {{
-    default corrected;
+    default limited 0.5;
 }}
 
 fluxRequired
@@ -279,6 +279,7 @@ def _write_fv_solution(case_dir: Path, config: ProjectConfig) -> None:
     is_steady = config.time_mode is TimeMode.STEADY
     is_compressible = config.flow_regime is FlowRegime.COMPRESSIBLE
     is_steady_compressible = is_steady and is_compressible
+    is_steady_incompressible = is_steady and not is_compressible
     compressible = is_compressible
     transient = not is_steady
     solved_fields = ("U", "k", "omega")
@@ -332,7 +333,9 @@ def _write_fv_solution(case_dir: Path, config: ProjectConfig) -> None:
         )
     )
     final_relaxation = (
-        '        "(U|e|h|k|omega)Final" 1.0;'
+        ""
+        if is_steady_incompressible
+        else '        "(U|e|h|k|omega)Final" 1.0;'
         if compressible
         else '        "(U|k|omega)Final" 1.0;'
     )
@@ -341,7 +344,13 @@ def _write_fv_solution(case_dir: Path, config: ProjectConfig) -> None:
         if compressible and not transient and not is_steady_compressible
         else ""
     )
-    pressure_relaxation = "0.15" if is_steady_compressible else "0.3"
+    pressure_relaxation = (
+        "0.2"
+        if is_steady_incompressible
+        else "0.15"
+        if is_steady_compressible
+        else "0.3"
+    )
     residual_control = (
         """    residualControl
     {
@@ -361,21 +370,19 @@ def _write_fv_solution(case_dir: Path, config: ProjectConfig) -> None:
     algorithm_settings = (
         """    nOuterCorrectors 1;
     nCorrectors 2;
-    nNonOrthogonalCorrectors 1;
+    nNonOrthogonalCorrectors 2;
     maxCo 0.8;
     maxDeltaT 10;
     rDeltaTSmoothingCoeff 0.05;
     rDeltaTDampingCoeff 0.5;
 """
         if is_steady_compressible
-        else
-        """    nNonOrthogonalCorrectors 2;
-    consistent yes;
+        else """    nNonOrthogonalCorrectors 2;
 """
         if algorithm == "SIMPLE"
-        else f"""    nOuterCorrectors 1;
+        else """    nOuterCorrectors 1;
     nCorrectors 2;
-    nNonOrthogonalCorrectors {1 if transient or is_steady_compressible else 2};
+    nNonOrthogonalCorrectors 2;
 """
     )
     content = _foam_header("system", "fvSolution", "dictionary") + f"""solvers
@@ -418,7 +425,7 @@ relaxationFactors
 {rho_relaxation}    }}
     equations
     {{
-        U {"0.3" if is_steady_compressible else "0.7" if transient else "0.5"};
+        U {"0.4" if is_steady_incompressible else "0.3" if is_steady_compressible else "0.7" if transient else "0.5"};
 {energy_relaxation}        k {"0.3" if is_steady_compressible else "0.7" if transient else "0.5"};
         omega {"0.3" if is_steady_compressible else "0.7" if transient else "0.5"};
 {final_relaxation}
@@ -819,20 +826,28 @@ RAS
 }
 """
     _write(case_dir / "constant" / "momentumTransport", turbulence)
+    inlet_velocity = max(
+        (
+            condition.velocity_magnitude
+            for condition in config.boundary_conditions.values()
+            if condition.type is BoundaryConditionType.VELOCITY_INLET
+        ),
+        default=0.0,
+    )
+    velocity_constraint = f"""limitVelocity
+{{
+    type        limitMag;
+    cellZone    all;
+    field       U;
+    max         {_number(max(200.0, inlet_velocity * 3.0))};
+}}
+"""
     if config.flow_regime is FlowRegime.COMPRESSIBLE:
         constraints = """limitp
 {
     type    limitPressure;
     min     10000;
     max     1000000;
-}
-"""
-        velocity_constraint = """limitVelocity
-{
-    type    limitMag;
-    cellZone    all;
-    field       U;
-    max     1500;
 }
 """
         is_steady_compressible = config.time_mode is TimeMode.STEADY
@@ -855,6 +870,8 @@ RAS
             constant_constraints += temperature_constraint
             constraints += velocity_constraint
             constant_constraints += velocity_constraint
+        else:
+            constraints += velocity_constraint
         _write(
             case_dir / "system" / "fvConstraints",
             _foam_header("system", "fvConstraints", "dictionary") + constraints,
@@ -865,7 +882,11 @@ RAS
             + constant_constraints,
         )
     else:
-        (case_dir / "system" / "fvConstraints").unlink(missing_ok=True)
+        _write(
+            case_dir / "system" / "fvConstraints",
+            _foam_header("system", "fvConstraints", "dictionary")
+            + velocity_constraint,
+        )
         (case_dir / "constant" / "fvConstraints").unlink(missing_ok=True)
 
 
