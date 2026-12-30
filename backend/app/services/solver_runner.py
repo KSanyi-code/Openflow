@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
+import time
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Deque, Literal
 from uuid import uuid4
 
-from ..schemas import JobStatus, SolverJobResponse, SolverStatus
+from ..schemas import JobStatus, SolverJobResponse, SolverMetrics, SolverStatus
 from .project_manager import ProjectConfigurationError, ProjectNotFoundError
 
 OPENFOAM_BASHRC = Path(
@@ -20,14 +22,84 @@ OPENFOAM_BASHRC = Path(
 )
 MAX_RETAINED_EVENTS = 2_000
 TERMINAL_JOB_STATUSES = {JobStatus.COMPLETED, JobStatus.FAILED}
-EventKind = Literal["log", "status", "reset"]
+EventKind = Literal["log", "status", "reset", "metrics"]
+
+TIME_PATTERN = re.compile(r"^Time = ([0-9eE.+-]+)s?")
+COURANT_PATTERN = re.compile(
+    r"Courant Number mean: ([0-9eE.+-]+) max: ([0-9eE.+-]+)"
+)
+RESIDUAL_PATTERN = re.compile(
+    r"Solving for (Ux|Uy|Uz|p|p_rgh|k|omega|e|h), "
+    r"Initial residual = ([0-9eE.+-]+)"
+)
+
+
+@dataclass
+class OpenFOAMLogParser:
+    target_end_time: float
+    started_at: float = field(default_factory=time.monotonic)
+    current_time: float = 0.0
+    residuals: dict[str, float] = field(default_factory=dict)
+    courant_mean: float | None = None
+    courant_max: float | None = None
+
+    def parse_line(self, line: str) -> list[SolverMetrics]:
+        events: list[SolverMetrics] = []
+        time_match = TIME_PATTERN.match(line)
+        if time_match:
+            next_time = float(time_match.group(1))
+            if self.residuals:
+                events.append(self._snapshot())
+                self.residuals.clear()
+            self.current_time = next_time
+            events.append(self._snapshot())
+            return events
+
+        courant_match = COURANT_PATTERN.search(line)
+        if courant_match:
+            self.courant_mean = float(courant_match.group(1))
+            self.courant_max = float(courant_match.group(2))
+            return events
+
+        residual_match = RESIDUAL_PATTERN.search(line)
+        if residual_match:
+            self.residuals[residual_match.group(1)] = float(residual_match.group(2))
+        return events
+
+    def flush(self) -> SolverMetrics | None:
+        if not self.residuals and self.current_time == 0:
+            return None
+        snapshot = self._snapshot()
+        self.residuals.clear()
+        return snapshot
+
+    def _snapshot(self) -> SolverMetrics:
+        progress = (
+            min(100.0, max(0.0, self.current_time / self.target_end_time * 100))
+            if self.target_end_time > 0
+            else 0.0
+        )
+        elapsed = max(0.0, time.monotonic() - self.started_at)
+        eta = (
+            elapsed * max(0.0, self.target_end_time - self.current_time) / self.current_time
+            if self.current_time > 0
+            else None
+        )
+        return SolverMetrics(
+            time=self.current_time,
+            progressPercent=progress,
+            etaSeconds=eta,
+            residuals=self.residuals.copy(),
+            courantMean=self.courant_mean,
+            courantMax=self.courant_max,
+        )
 
 
 @dataclass(frozen=True)
 class SolverEvent:
     event_id: int
     kind: EventKind
-    data: dict[str, str | int]
+    data: dict[str, object]
 
 
 @dataclass
@@ -36,6 +108,7 @@ class SolverJob:
     project_id: str
     status: JobStatus
     started_at: datetime
+    target_end_time: float = 1.0
     events: Deque[SolverEvent] = field(
         default_factory=lambda: deque(maxlen=MAX_RETAINED_EVENTS)
     )
@@ -73,6 +146,7 @@ class SolverRunner:
         case_dir: Path,
         has_mesh: bool,
         solver_name: Literal["incompressibleFluid", "fluid"] = "incompressibleFluid",
+        target_end_time: float = 1.0,
     ) -> SolverJob:
         with self._lock:
             if self.has_active_job(project_id):
@@ -89,6 +163,7 @@ class SolverRunner:
                 project_id=project_id,
                 status=JobStatus.QUEUED,
                 started_at=datetime.now(timezone.utc),
+                target_end_time=target_end_time,
             )
             self._jobs[job.job_id] = job
             self._emit(job, "status", {"status": JobStatus.QUEUED.value})
@@ -199,13 +274,20 @@ run_step reconstructPar || exit $?
                 limit=1024 * 1024,
             )
             assert job.process.stdout is not None
+            parser = OpenFOAMLogParser(job.target_end_time)
             while line := await job.process.stdout.readline():
+                decoded_line = line.decode("utf-8", errors="replace").rstrip()
                 self._emit(
                     job,
                     "log",
-                    {"line": line.decode("utf-8", errors="replace").rstrip()},
+                    {"line": decoded_line},
                 )
+                for metrics in parser.parse_line(decoded_line):
+                    self._emit(job, "metrics", metrics.model_dump(by_alias=True))
             job.return_code = await job.process.wait()
+            final_metrics = parser.flush()
+            if final_metrics is not None:
+                self._emit(job, "metrics", final_metrics.model_dump(by_alias=True))
             if job.return_code == 0:
                 self._set_status(job, JobStatus.COMPLETED)
             else:
@@ -248,13 +330,13 @@ run_step reconstructPar || exit $?
             )
 
     @staticmethod
-    def _emit(job: SolverJob, kind: EventKind, data: dict[str, str | int]) -> None:
+    def _emit(job: SolverJob, kind: EventKind, data: dict[str, object]) -> None:
         job.events.append(SolverEvent(job.next_event_id, kind, data))
         job.next_event_id += 1
         job.changed.set()
 
     @staticmethod
-    def _sse(event_id: int, kind: EventKind, data: dict[str, str | int]) -> str:
+    def _sse(event_id: int, kind: EventKind, data: dict[str, object]) -> str:
         return (
             f"id: {event_id}\n"
             f"event: {kind}\n"

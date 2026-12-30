@@ -49,6 +49,7 @@ import {
 } from 'lucide-react';
 import { Brand } from '../components/Brand';
 import { ErrorNotice } from '../components/ErrorNotice';
+import { ResidualChart } from '../components/ResidualChart';
 import { StatusBadge } from '../components/StatusBadge';
 import { projectsApi, resolveApiUrl } from '../services/api';
 import {
@@ -63,9 +64,12 @@ import {
   type MeshResolutionPreset,
   type ModelTransform,
   type Project,
+  type ResidualSample,
   type SolverJob,
   type SolverJobStatus,
+  type SolverMetrics,
   type SolverStatus,
+  type TimeMode,
 } from '../types';
 
 type Section = 'Model' | 'Boundaries' | 'Boundary Conditions' | 'Simulation' | 'View';
@@ -118,6 +122,30 @@ function calculateCellCounts(
     cellsY: countForLength(domain.y),
     cellsZ: countForLength(domain.z),
   };
+}
+
+function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return 'Estimating';
+  const remaining = Math.max(0, Math.round(seconds));
+  const minutes = Math.floor(remaining / 60);
+  const wholeSeconds = remaining % 60;
+  return minutes > 0
+    ? `${minutes}:${wholeSeconds.toString().padStart(2, '0')}`
+    : `${wholeSeconds}s`;
+}
+
+const MAX_RESIDUAL_SAMPLES = 2_000;
+
+function retainEvenlySpacedResidualHistory(
+  samples: ResidualSample[],
+): ResidualSample[] {
+  if (samples.length <= MAX_RESIDUAL_SAMPLES) return samples;
+
+  const lastIndex = samples.length - 1;
+  const stride = lastIndex / (MAX_RESIDUAL_SAMPLES - 1);
+  return Array.from({ length: MAX_RESIDUAL_SAMPLES }, (_, index) =>
+    samples[Math.round(index * stride)],
+  );
 }
 
 function DomainBox({
@@ -568,6 +596,15 @@ export function WorkspacePage({
   );
   const [temperatureK, setTemperatureK] = useState(project.temperatureK ?? 300);
   const [endTime, setEndTime] = useState(project.endTime ?? 1000);
+  const [timeMode, setTimeMode] = useState<TimeMode>(project.timeMode ?? 'steady');
+  const [transientEndTime, setTransientEndTime] = useState(
+    project.transientEndTime ?? 1.0,
+  );
+  const [timeStep, setTimeStep] = useState(project.timeStep ?? 0.001);
+  const [maxCourant, setMaxCourant] = useState(project.maxCourant ?? 1.0);
+  const [writeIntervalSeconds, setWriteIntervalSeconds] = useState(
+    project.writeIntervalSeconds ?? 0.05,
+  );
   const [meshResolutionPreset, setMeshResolutionPreset] =
     useState<MeshResolutionPreset>(project.meshResolutionPreset ?? 'medium');
   const initialBaseCellSize =
@@ -598,6 +635,8 @@ export function WorkspacePage({
     null,
   );
   const [solverLogs, setSolverLogs] = useState<string[]>([]);
+  const [solverMetrics, setSolverMetrics] = useState<SolverMetrics | null>(null);
+  const [residualSamples, setResidualSamples] = useState<ResidualSample[]>([]);
   const [caseStatus, setCaseStatus] = useState<SolverStatus>(project.status);
   const [paraviewPid, setParaviewPid] = useState<number | null>(null);
   const hasValidCellCounts = [cellsX, cellsY, cellsZ].every(
@@ -609,6 +648,7 @@ export function WorkspacePage({
   const exceedsCellWarningThreshold =
     estimatedBaseCellCount !== null &&
     estimatedBaseCellCount > BigInt(1_500_000);
+  const telemetryTarget = timeMode === 'transient' ? transientEndTime : endTime;
 
   useEffect(() => {
     if (!solverJob) return;
@@ -642,9 +682,25 @@ export function WorkspacePage({
         setSolverLogs((current) => [...current, `[openflow] ${payload.message}`]);
       }
     };
+    const onMetrics = (event: Event) => {
+      const payload = JSON.parse(
+        (event as MessageEvent<string>).data,
+      ) as SolverMetrics;
+      if (!Number.isFinite(payload.time)) return;
+      setSolverMetrics(payload);
+      if (payload.residuals && Object.keys(payload.residuals).length > 0) {
+        setResidualSamples((current) =>
+          retainEvenlySpacedResidualHistory([
+            ...current,
+            { time: payload.time, residuals: payload.residuals },
+          ]),
+        );
+      }
+    };
     stream.addEventListener('log', onLog);
     stream.addEventListener('status', onStatus);
     stream.addEventListener('reset', onReset);
+    stream.addEventListener('metrics', onMetrics);
     stream.onerror = () => {
       if (stream.readyState === EventSource.CLOSED) {
         setError('The solver log stream closed before the job finished.');
@@ -857,14 +913,23 @@ export function WorkspacePage({
     setSaved(false);
   }
 
-  async function save() {
+  function updateTransientSetting(
+    setter: (value: number) => void,
+    value: number,
+  ) {
+    setter(value);
+    setCaseStatus('ready');
+    setSaved(false);
+  }
+
+  async function save(): Promise<boolean> {
     if (Object.values(domain).some((value) => !Number.isFinite(value) || value <= 0)) {
       setError('Domain dimensions must be greater than zero.');
-      return;
+      return false;
     }
     if (Object.values(domainCenter).some((value) => !Number.isFinite(value))) {
       setError('Domain center coordinates must be finite numbers.');
-      return;
+      return false;
     }
     if (
       Object.values(modelTransform.position).some((value) => !Number.isFinite(value)) ||
@@ -874,19 +939,28 @@ export function WorkspacePage({
       )
     ) {
       setError('Model transform values must be finite and scale values must be positive.');
-      return;
+      return false;
     }
     if (!Number.isFinite(kinematicViscosity) || kinematicViscosity <= 0) {
       setError('Kinematic viscosity must be greater than zero.');
-      return;
+      return false;
     }
     if (!Number.isFinite(temperatureK) || temperatureK <= 0) {
       setError('Temperature must be greater than zero kelvin.');
-      return;
+      return false;
     }
-    if (!Number.isInteger(endTime) || endTime < 1) {
+    if (timeMode === 'steady' && (!Number.isInteger(endTime) || endTime < 1)) {
       setError('Simulation length must be a positive whole number of iterations.');
-      return;
+      return false;
+    }
+    if (
+      timeMode === 'transient' &&
+      [transientEndTime, timeStep, maxCourant, writeIntervalSeconds].some(
+        (value) => !Number.isFinite(value) || value <= 0,
+      )
+    ) {
+      setError('Transient duration, time step, Courant number, and frame interval must be greater than zero.');
+      return false;
     }
     if (
       !hasValidCellCounts ||
@@ -894,7 +968,7 @@ export function WorkspacePage({
       baseCellSize <= 0
     ) {
       setError('Mesh resolution must use positive cell counts and cell size.');
-      return;
+      return false;
     }
     if (
       !Number.isInteger(surfaceRefinementLevel) ||
@@ -902,7 +976,7 @@ export function WorkspacePage({
       surfaceRefinementLevel > 4
     ) {
       setError('Surface refinement level must be an integer from 1 to 4.');
-      return;
+      return false;
     }
     for (const [face, condition] of Object.entries(conditions)) {
       if (
@@ -911,7 +985,7 @@ export function WorkspacePage({
           condition.velocityMagnitude < 0)
       ) {
         setError(`Velocity magnitude for ${face} must be zero or greater.`);
-        return;
+        return false;
       }
       if (
         condition?.pressure !== null &&
@@ -919,7 +993,7 @@ export function WorkspacePage({
         !Number.isFinite(condition.pressure)
       ) {
         setError(`Pressure for ${face} must be a finite number.`);
-        return;
+        return false;
       }
     }
     setSaving(true);
@@ -935,6 +1009,11 @@ export function WorkspacePage({
         flowRegime,
         temperatureK,
         endTime,
+        timeMode,
+        transientEndTime,
+        timeStep,
+        maxCourant,
+        writeIntervalSeconds,
         meshResolutionPreset,
         baseCellSize,
         cellsX,
@@ -945,8 +1024,10 @@ export function WorkspacePage({
       onProjectUpdate(updated);
       setCaseStatus(updated.status);
       setSaved(true);
+      return true;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Unable to save project.');
+      return false;
     } finally {
       setSaving(false);
     }
@@ -973,7 +1054,10 @@ export function WorkspacePage({
 
   async function startSolver() {
     setError(null);
+    if (!saved && !(await save())) return;
     setSolverLogs([]);
+    setSolverMetrics(null);
+    setResidualSamples([]);
     setSolverJobStatus('queued');
     try {
       const job = await projectsApi.startSolver(project.id);
@@ -1549,6 +1633,35 @@ export function WorkspacePage({
                   <div className="border-t border-[#252b32] pt-4">
                     <PanelHeading icon={<Settings2Icon />} title="Run configuration" />
                     <div className="mt-3 space-y-3">
+                      <div>
+                        <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                          Simulation mode
+                        </span>
+                        <div className="grid grid-cols-2 gap-1 rounded border border-[#303741] bg-[#0c0f13] p-1">
+                          {([
+                            ['steady', 'Steady-State'],
+                            ['transient', 'Transient'],
+                          ] as const).map(([mode, label]) => (
+                            <button
+                              type="button"
+                              key={mode}
+                              aria-pressed={timeMode === mode}
+                              onClick={() => {
+                                setTimeMode(mode);
+                                setCaseStatus('ready');
+                                setSaved(false);
+                              }}
+                              className={`h-7 rounded text-[10px] transition ${
+                                timeMode === mode
+                                  ? 'border border-cyan-800 bg-cyan-950/50 text-cyan-200'
+                                  : 'border border-transparent text-slate-500 hover:text-slate-300'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                       <label className="block">
                         <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
                           Flow regime
@@ -1614,10 +1727,11 @@ export function WorkspacePage({
                           </div>
                         </label>
                       )}
-                      <div>
+                      {timeMode === 'steady' ? (
+                        <div>
                         <label className="block">
                           <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
-                            Simulation length
+                            Simulation length (iterations)
                           </span>
                           <div className="flex h-9 items-center rounded border border-[#303741] bg-[#0c0f13] focus-within:border-cyan-800">
                             <input
@@ -1652,7 +1766,44 @@ export function WorkspacePage({
                             </button>
                           ))}
                         </div>
-                      </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {([
+                            ['Duration (s)', transientEndTime, setTransientEndTime],
+                            ['Initial time step (s)', timeStep, setTimeStep],
+                            ['Max Courant number', maxCourant, setMaxCourant],
+                            [
+                              'Save frame interval (s)',
+                              writeIntervalSeconds,
+                              setWriteIntervalSeconds,
+                            ],
+                          ] as const).map(([label, value, setter]) => (
+                            <label className="block" key={label}>
+                              <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                                {label}
+                              </span>
+                              <input
+                                type="number"
+                                min="0.000001"
+                                step="any"
+                                value={value}
+                                onChange={(event) =>
+                                  updateTransientSetting(
+                                    setter,
+                                    Number(event.target.value),
+                                  )
+                                }
+                                className="mono h-9 w-full rounded border border-[#303741] bg-[#0c0f13] px-2.5 text-xs text-slate-200 outline-none focus:border-cyan-800"
+                              />
+                            </label>
+                          ))}
+                          <p className="rounded border border-cyan-900/40 bg-cyan-950/20 p-2.5 text-[9px] leading-4 text-cyan-200/70">
+                            Save frames are written at the selected interval. Press
+                            Play in ParaView to animate time-varying vortices.
+                          </p>
+                        </div>
+                      )}
                     </div>
                     <div className="mt-3 space-y-2 rounded border border-[#252b32] bg-[#0d1014] p-3">
                       <div className="flex justify-between text-[10px]">
@@ -1667,10 +1818,19 @@ export function WorkspacePage({
                             : 'fluid'}
                         </span>
                       </div>
-                      <div className="flex justify-between text-[10px]">
-                        <span className="text-slate-500">Iterations</span>
-                        <span className="mono text-slate-300">{endTime}</span>
-                      </div>
+                      {timeMode === 'steady' ? (
+                        <div className="flex justify-between text-[10px]">
+                          <span className="text-slate-500">Iterations</span>
+                          <span className="mono text-slate-300">{endTime}</span>
+                        </div>
+                      ) : (
+                        <div className="flex justify-between text-[10px]">
+                          <span className="text-slate-500">Duration</span>
+                          <span className="mono text-slate-300">
+                            {transientEndTime} s
+                          </span>
+                        </div>
+                      )}
                       <div className="flex justify-between text-[10px]">
                         <span className="text-slate-500">Parallel workers</span>
                         <span className="mono text-slate-300">Detected CPU cores</span>
@@ -1678,6 +1838,55 @@ export function WorkspacePage({
                     </div>
                   </div>
                   <div className="rounded border border-[#292f37] bg-[#11161b] p-3">
+                    <div className="mb-3 rounded border border-[#252b32] bg-[#0d1014] p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-medium text-slate-300">
+                          Simulation progress
+                        </span>
+                        <span className="mono text-[9px] text-cyan-300">
+                          {(solverMetrics?.progressPercent ?? 0).toFixed(1)}%
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label="Simulation progress"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={solverMetrics?.progressPercent ?? 0}
+                        className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#242b33]"
+                      >
+                        <div
+                          className="h-full rounded-full bg-cyan-500 transition-[width] duration-300"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.max(0, solverMetrics?.progressPercent ?? 0),
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[9px] text-slate-500">
+                        <span>
+                          {timeMode === 'transient' ? 'Time' : 'Iteration'}{' '}
+                          {(solverMetrics?.time ?? 0).toPrecision(4)} /{' '}
+                          {telemetryTarget}
+                          {timeMode === 'transient' ? ' s' : ''}
+                        </span>
+                        <span>ETA {formatEta(solverMetrics?.etaSeconds ?? null)}</span>
+                        {timeMode === 'transient' &&
+                          solverMetrics?.courantMax !== null &&
+                          solverMetrics?.courantMax !== undefined && (
+                            <span className="rounded border border-amber-800/60 bg-amber-950/30 px-1.5 py-0.5 text-amber-300">
+                              Max Courant {solverMetrics.courantMax.toPrecision(3)}
+                            </span>
+                          )}
+                      </div>
+                    </div>
+                    <ResidualChart
+                      samples={residualSamples}
+                      timeLabel={timeMode === 'transient' ? 'time (s)' : 'iteration'}
+                      targetTime={telemetryTarget}
+                    />
                     <div className="flex items-center justify-between text-[10px]">
                       <span className="flex items-center gap-2 font-medium text-slate-300">
                         <Terminal size={13} className="text-slate-500" />

@@ -173,6 +173,11 @@ class ProjectManager:
             flowRegime=config.flow_regime,
             temperatureK=config.temperature_k,
             endTime=config.end_time,
+            timeMode=config.time_mode,
+            transientEndTime=config.transient_end_time,
+            timeStep=config.time_step,
+            maxCourant=config.max_courant,
+            writeIntervalSeconds=config.write_interval_seconds,
             meshUrl=mesh_url,
             domain=config.domain_dimensions,
             domainMin=config.domain_min,
@@ -324,6 +329,16 @@ class ProjectManager:
                 values["temperature_k"] = request.temperature_k
             if request.end_time is not None:
                 values["end_time"] = request.end_time
+            if request.time_mode is not None:
+                values["time_mode"] = request.time_mode
+            if request.transient_end_time is not None:
+                values["transient_end_time"] = request.transient_end_time
+            if request.time_step is not None:
+                values["time_step"] = request.time_step
+            if request.max_courant is not None:
+                values["max_courant"] = request.max_courant
+            if request.write_interval_seconds is not None:
+                values["write_interval_seconds"] = request.write_interval_seconds
             if "mesh_url" in provided:
                 requested_url = request.mesh_url
                 stored_mesh_url = (

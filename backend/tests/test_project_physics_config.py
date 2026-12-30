@@ -36,6 +36,11 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             self.assertEqual(initial_config["flowRegime"], "incompressible")
             self.assertEqual(initial_config["temperatureK"], 300.0)
             self.assertEqual(initial_config["endTime"], 1000)
+            self.assertEqual(initial_config["timeMode"], "steady")
+            self.assertEqual(initial_config["transientEndTime"], 1.0)
+            self.assertEqual(initial_config["timeStep"], 0.001)
+            self.assertEqual(initial_config["maxCourant"], 1.0)
+            self.assertEqual(initial_config["writeIntervalSeconds"], 0.05)
             self.assertEqual(initial_config["domainCenter"], {"x": 0, "y": 0, "z": 0})
             self.assertEqual(initial_config["meshResolutionPreset"], "medium")
             self.assertEqual(initial_config["baseCellSize"], 0.1)
@@ -293,6 +298,39 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             baked_path.write_bytes(b"stale transformed data")
             manager.prepare_case(project.id)
             self.assertEqual(baked_path.read_bytes(), baked_bytes)
+
+    def test_transient_settings_persist_and_regenerate_dictionaries(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manager = ProjectManager(Path(temporary_directory))
+            project = manager.create_project(
+                ProjectCreateRequest(name="transient-case")
+            )
+            updated = manager.update_project(
+                project.id,
+                ProjectUpdateRequest.model_validate(
+                    {
+                        "timeMode": "transient",
+                        "transientEndTime": 3.5,
+                        "timeStep": 0.005,
+                        "maxCourant": 0.8,
+                        "writeIntervalSeconds": 0.1,
+                    }
+                ),
+            )
+            case_dir = Path(project.path)
+            saved = json.loads(
+                (case_dir / "case_config.json").read_text(encoding="utf-8")
+            )
+            control_dict = (case_dir / "system" / "controlDict").read_text()
+
+        self.assertEqual(updated.time_mode.value, "transient")
+        self.assertEqual(updated.transient_end_time, 3.5)
+        self.assertEqual(updated.time_step, 0.005)
+        self.assertEqual(updated.max_courant, 0.8)
+        self.assertEqual(updated.write_interval_seconds, 0.1)
+        self.assertEqual(saved["timeMode"], "transient")
+        self.assertEqual(saved["transientEndTime"], 3.5)
+        self.assertIn("endTime         3.5;", control_dict)
 
 
 if __name__ == "__main__":

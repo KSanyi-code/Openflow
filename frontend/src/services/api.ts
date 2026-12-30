@@ -11,6 +11,7 @@ import type {
   Project,
   SolverJob,
   SystemStatus,
+  TimeMode,
 } from '../types';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -73,6 +74,11 @@ export const projectsApi = {
       flowRegime: FlowRegime;
       temperatureK: number;
       endTime: number;
+      timeMode: TimeMode;
+      transientEndTime: number;
+      timeStep: number;
+      maxCourant: number;
+      writeIntervalSeconds: number;
       meshResolutionPreset: MeshResolutionPreset;
       baseCellSize: number;
       cellsX: number;

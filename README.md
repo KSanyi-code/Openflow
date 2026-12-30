@@ -91,6 +91,11 @@ Project objects have the shape:
   "flowRegime": "incompressible",
   "temperatureK": 300,
   "endTime": 1000,
+  "timeMode": "steady",
+  "transientEndTime": 1.0,
+  "timeStep": 0.002,
+  "maxCourant": 1.0,
+  "writeIntervalSeconds": 0.05,
   "meshResolutionPreset": "medium",
   "baseCellSize": 0.1,
   "cellsX": 120,
@@ -140,8 +145,11 @@ Project objects have the shape:
 Project `status` is one of `ready`, `running`, `completed`, or `error`.
 `kinematicViscosity` is configured directly in m²/s for incompressible runs.
 `flowRegime` is `incompressible` or `compressible`; compressible cases use the
-configured `temperatureK` for their inlet temperature. `endTime` is the
-iteration count; generated cases write results at roughly ten intervals.
+configured `temperatureK` for their inlet temperature. `timeMode` is `steady`
+or `transient`. Steady cases use `endTime` as the iteration count and write
+results at roughly ten intervals. Transient cases use `transientEndTime`,
+`timeStep`, `maxCourant`, and `writeIntervalSeconds` for physical-time controls
+and output frames.
 Mesh presets use base cell sizes of 0.2, 0.1, 0.05, and 0.025 m for coarse,
 medium, fine, and ultra respectively. Cell counts are rounded from domain
 length divided by base cell size (with at least one cell per axis); custom

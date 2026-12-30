@@ -14,6 +14,7 @@ from ..schemas import (
     FlowRegime,
     ModelTransform,
     ProjectConfig,
+    TimeMode,
 )
 
 FACE_VERTICES: dict[DomainFace, tuple[int, int, int, int]] = {
@@ -150,14 +151,25 @@ def _write_control_dict(case_dir: Path, config: ProjectConfig) -> None:
         if config.flow_regime is FlowRegime.INCOMPRESSIBLE
         else "fluid"
     )
-    content = _foam_header("system", "controlDict", "dictionary") + f"""solver          {solver};
-startFrom       startTime;
-startTime       0;
-stopAt          endTime;
+    if config.time_mode is TimeMode.TRANSIENT:
+        run_control = f"""stopAt          endTime;
+endTime         {_number(config.transient_end_time)};
+deltaT          {_number(config.time_step)};
+writeControl    adjustableRunTime;
+writeInterval   {_number(config.write_interval_seconds)};
+adjustTimeStep  yes;
+maxCo           {_number(config.max_courant)};"""
+    else:
+        run_control = f"""stopAt          endTime;
 endTime         {config.end_time};
 deltaT          1;
 writeControl    timeStep;
 writeInterval   {max(1, config.end_time // 10)};
+adjustTimeStep  no;"""
+    content = _foam_header("system", "controlDict", "dictionary") + f"""solver          {solver};
+startFrom       startTime;
+startTime       0;
+{run_control}
 purgeWrite      0;
 writeFormat     ascii;
 writePrecision  8;
@@ -170,29 +182,33 @@ runTimeModifiable true;
 
 
 def _write_fv_schemes(case_dir: Path, config: ProjectConfig) -> None:
+    if config.time_mode is TimeMode.TRANSIENT:
+        ddt_scheme = "Euler"
+    else:
+        ddt_scheme = "steadyState"
     if config.flow_regime is FlowRegime.COMPRESSIBLE:
-        content = _foam_header("system", "fvSchemes", "dictionary") + """ddtSchemes
-{
-    default steadyState;
-}
+        content = _foam_header("system", "fvSchemes", "dictionary") + f"""ddtSchemes
+{{
+    default {ddt_scheme};
+}}
 
 gradSchemes
-{
+{{
     default Gauss linear;
     limited cellLimited Gauss linear 1;
     grad(U) $limited;
     grad(k) $limited;
     grad(omega) $limited;
     grad(epsilon) $limited;
-}
+}}
 
 divSchemes
-{
+{{
     default none;
-    div(phi,U) bounded Gauss linearUpwind limited;
+    div(phi,U) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss linearUpwind grad(U);
+    div(phi,k) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
+    div(phi,omega) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
     turbulence bounded Gauss limitedLinear 1;
-    div(phi,k) $turbulence;
-    div(phi,omega) $turbulence;
     div(phi,epsilon) $turbulence;
     div(phi,e) $turbulence;
     div(phi,h) $turbulence;
@@ -201,200 +217,169 @@ divSchemes
     div(phid,p) Gauss upwind;
     div(phi,(p|rho)) bounded Gauss upwind;
     div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;
-}
+}}
 
 laplacianSchemes
-{
+{{
     default Gauss linear corrected;
-}
+}}
 
 interpolationSchemes
-{
+{{
     default linear;
-}
+}}
 
 snGradSchemes
-{
+{{
     default corrected;
-}
+}}
 
 fluxRequired
-{
+{{
     default no;
     p;
-}
+}}
 
 wallDist
-{
+{{
     method meshWave;
-}
+}}
 """
     else:
-        content = _foam_header("system", "fvSchemes", "dictionary") + """ddtSchemes
-{
-    default steadyState;
-}
+        content = _foam_header("system", "fvSchemes", "dictionary") + f"""ddtSchemes
+{{
+    default {ddt_scheme};
+}}
 
 gradSchemes
-{
+{{
     default Gauss linear;
     limited cellLimited Gauss linear 1;
     grad(U) $limited;
     grad(k) $limited;
     grad(omega) $limited;
-}
+}}
 
 divSchemes
-{
+{{
     default none;
-    div(phi,U) bounded Gauss linearUpwind limited;
+    div(phi,U) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss linearUpwind grad(U);
     turbulence bounded Gauss limitedLinear 1;
-    div(phi,k) $turbulence;
-    div(phi,omega) $turbulence;
+    div(phi,k) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
+    div(phi,omega) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
     div(phi,epsilon) $turbulence;
     div((nuEff*dev2(T(grad(U))))) Gauss linear;
-}
+}}
 
 laplacianSchemes
-{
+{{
     default Gauss linear corrected;
-}
+}}
 
 interpolationSchemes
-{
+{{
     default linear;
-}
+}}
 
 snGradSchemes
-{
+{{
     default corrected;
-}
+}}
 
 wallDist
-{
+{{
     method meshWave;
-}
+}}
 """
     _write(case_dir / "system" / "fvSchemes", content)
 
 
 def _write_fv_solution(case_dir: Path, config: ProjectConfig) -> None:
-    if config.flow_regime is FlowRegime.COMPRESSIBLE:
-        content = _foam_header("system", "fvSolution", "dictionary") + """solvers
-{
+    fields = (
+        "rho|U|k|omega|epsilon|e|h"
+        if config.flow_regime is FlowRegime.COMPRESSIBLE
+        else "U|k|omega|epsilon"
+    )
+    solvers = f"""solvers
+{{
     p
-    {
+    {{
         solver GAMG;
         smoother GaussSeidel;
         tolerance 1e-6;
         relTol 0.1;
-    }
+    }}
 
     pFinal
-    {
+    {{
         $p;
         relTol 0;
-    }
+    }}
 
     Phi
-    {
+    {{
         $p;
-    }
+    }}
 
-    "(rho|U|k|omega|epsilon|e|h)"
-    {
+    "({fields})"
+    {{
         solver smoothSolver;
         smoother symGaussSeidel;
         tolerance 1e-6;
         relTol 0.1;
-    }
+    }}
 
-    "(rho|U|k|omega|epsilon|e|h)Final"
-    {
-        solver smoothSolver;
-        smoother symGaussSeidel;
-        tolerance 1e-6;
+    "({fields})Final"
+    {{
+        $U;
         relTol 0;
+    }}
+}}
+"""
+
+    if config.time_mode is TimeMode.TRANSIENT:
+        pimple = """PIMPLE
+{
+    nOuterCorrectors 3;
+    nCorrectors 2;
+    nNonOrthogonalCorrectors 1;
+    momentumPredictor yes;
+    pRefCell 0;
+    pRefValue 0;
+}
+"""
+        relaxation = """relaxationFactors
+{
+    fields
+    {
+        p 0.3;
+    }
+    equations
+    {
+        U 0.7;
+        k 0.7;
+        omega 0.7;
+        "(U|p|k|omega)Final" 1.0;
     }
 }
-
-PIMPLE
+"""
+    else:
+        pimple = """PIMPLE
 {
-    nNonOrthogonalCorrectors 0;
+    nOuterCorrectors 1;
+    nCorrectors 2;
+    nNonOrthogonalCorrectors 2;
     residualControl
     {
         p 1e-4;
         U 1e-4;
         "(k|omega|epsilon|e|h)" 1e-4;
     }
-}
-
-relaxationFactors
-{
-    fields
-    {
-        p 0.3;
-        rho 0.01;
-    }
-    equations
-    {
-        U 0.7;
-        "(e|h)" 0.7;
-        "(k|epsilon|omega)" 0.7;
-    }
-}
-"""
-    else:
-        content = _foam_header("system", "fvSolution", "dictionary") + """solvers
-{
-    p
-    {
-        solver GAMG;
-        smoother GaussSeidel;
-        tolerance 1e-6;
-        relTol 0.1;
-    }
-
-    pFinal
-    {
-        $p;
-        relTol 0;
-    }
-
-    Phi
-    {
-        $p;
-    }
-
-    "(U|k|omega|epsilon)"
-    {
-        solver smoothSolver;
-        smoother symGaussSeidel;
-        tolerance 1e-6;
-        relTol 0.1;
-    }
-
-    "(U|k|omega|epsilon)Final"
-    {
-        $U;
-        relTol 0;
-    }
-}
-
-PIMPLE
-{
-    nNonOrthogonalCorrectors 0;
-    residualControl
-    {
-        p 1e-4;
-        U 1e-4;
-        "(k|omega|epsilon)" 1e-4;
-    }
     pRefCell 0;
     pRefValue 0;
 }
-
-relaxationFactors
+"""
+        relaxation = """relaxationFactors
 {
     fields
     {
@@ -402,11 +387,16 @@ relaxationFactors
     }
     equations
     {
-        U 0.7;
-        "(k|omega|epsilon)" 0.7;
+        U 0.5;
+        k 0.5;
+        omega 0.5;
+        "(U|k|omega)Final" 1.0;
     }
 }
 """
+    content = _foam_header("system", "fvSolution", "dictionary") + (
+        solvers + pimple + relaxation
+    )
     _write(case_dir / "system" / "fvSolution", content)
 
 

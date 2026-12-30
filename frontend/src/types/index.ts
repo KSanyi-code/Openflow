@@ -17,6 +17,7 @@ export type BoundaryConditionType =
 export type SolverStatus = 'ready' | 'running' | 'completed' | 'error';
 export type SolverJobStatus = 'queued' | 'running' | 'completed' | 'failed';
 export type FlowRegime = 'incompressible' | 'compressible';
+export type TimeMode = 'steady' | 'transient';
 export type MeshResolutionPreset =
   | 'coarse'
   | 'medium'
@@ -62,6 +63,11 @@ export interface Project {
   flowRegime: FlowRegime;
   temperatureK: number;
   endTime: number;
+  timeMode: TimeMode;
+  transientEndTime: number;
+  timeStep: number;
+  maxCourant: number;
+  writeIntervalSeconds: number;
   meshResolutionPreset: MeshResolutionPreset;
   baseCellSize: number;
   cellsX: number;
@@ -95,6 +101,20 @@ export interface SolverJob {
   projectId: string;
   status: SolverJobStatus;
   eventsUrl: string;
+}
+
+export interface SolverMetrics {
+  time: number;
+  progressPercent: number;
+  etaSeconds: number | null;
+  residuals: Record<string, number>;
+  courantMean: number | null;
+  courantMax: number | null;
+}
+
+export interface ResidualSample {
+  time: number;
+  residuals: Record<string, number>;
 }
 
 export interface ParaViewLaunchResult {

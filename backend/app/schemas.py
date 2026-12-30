@@ -37,6 +37,11 @@ class FlowRegime(str, Enum):
     COMPRESSIBLE = "compressible"
 
 
+class TimeMode(str, Enum):
+    STEADY = "steady"
+    TRANSIENT = "transient"
+
+
 class MeshResolutionPreset(str, Enum):
     COARSE = "coarse"
     MEDIUM = "medium"
@@ -174,6 +179,31 @@ class ProjectConfig(BaseModel):
         allow_inf_nan=False,
     )
     end_time: int = Field(default=1000, alias="endTime", ge=1, le=1_000_000_000)
+    time_mode: TimeMode = Field(default=TimeMode.STEADY, alias="timeMode")
+    transient_end_time: float = Field(
+        default=1.0,
+        alias="transientEndTime",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    time_step: float = Field(
+        default=0.001,
+        alias="timeStep",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    max_courant: float = Field(
+        default=1.0,
+        alias="maxCourant",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    write_interval_seconds: float = Field(
+        default=0.05,
+        alias="writeIntervalSeconds",
+        gt=0,
+        allow_inf_nan=False,
+    )
     domain_min: Point3D = Field(alias="domainMin")
     domain_max: Point3D = Field(alias="domainMax")
     domain_center: Point3D = Field(
@@ -430,6 +460,31 @@ class ProjectUpdateRequest(BaseModel):
         ge=1,
         le=1_000_000_000,
     )
+    time_mode: TimeMode | None = Field(default=None, alias="timeMode")
+    transient_end_time: float | None = Field(
+        default=None,
+        alias="transientEndTime",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    time_step: float | None = Field(
+        default=None,
+        alias="timeStep",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    max_courant: float | None = Field(
+        default=None,
+        alias="maxCourant",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    write_interval_seconds: float | None = Field(
+        default=None,
+        alias="writeIntervalSeconds",
+        gt=0,
+        allow_inf_nan=False,
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -486,6 +541,11 @@ class ProjectResponse(BaseModel):
     flow_regime: FlowRegime = Field(alias="flowRegime")
     temperature_k: float = Field(alias="temperatureK")
     end_time: int = Field(alias="endTime")
+    time_mode: TimeMode = Field(alias="timeMode")
+    transient_end_time: float = Field(alias="transientEndTime")
+    time_step: float = Field(alias="timeStep")
+    max_courant: float = Field(alias="maxCourant")
+    write_interval_seconds: float = Field(alias="writeIntervalSeconds")
     mesh_url: str | None = Field(alias="meshUrl")
     domain: DomainDimensions
     domain_min: Point3D = Field(alias="domainMin")
@@ -520,3 +580,12 @@ class SolverJobCreatedResponse(BaseModel):
     project_id: str = Field(alias="projectId")
     status: JobStatus
     events_url: str = Field(alias="eventsUrl")
+
+
+class SolverMetrics(BaseModel):
+    time: float
+    progress_percent: float = Field(alias="progressPercent", ge=0, le=100)
+    eta_seconds: float | None = Field(default=None, alias="etaSeconds", ge=0)
+    residuals: dict[str, float] = Field(default_factory=dict)
+    courant_mean: float | None = Field(default=None, alias="courantMean", ge=0)
+    courant_max: float | None = Field(default=None, alias="courantMax", ge=0)

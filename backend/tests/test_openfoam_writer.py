@@ -15,6 +15,7 @@ from app.schemas import (
     Point3D,
     ProjectConfig,
     Scale3D,
+    TimeMode,
 )
 from app.services.openfoam_writer import generate_case, transform_stl
 
@@ -31,6 +32,11 @@ def make_config(
     cell_counts: tuple[int, int, int] | None = None,
     surface_refinement_level: int = 2,
     domain_center: Point3D | None = None,
+    time_mode: TimeMode = TimeMode.STEADY,
+    transient_end_time: float = 1.0,
+    time_step: float = 0.001,
+    max_courant: float = 1.0,
+    write_interval_seconds: float = 0.05,
 ) -> ProjectConfig:
     values: dict[str, object] = {}
     if domain_center is not None:
@@ -64,6 +70,11 @@ def make_config(
         kinematicViscosity=kinematic_viscosity,
         temperatureK=temperature_k,
         endTime=end_time,
+        timeMode=time_mode,
+        transientEndTime=transient_end_time,
+        timeStep=time_step,
+        maxCourant=max_courant,
+        writeIntervalSeconds=write_interval_seconds,
         meshResolutionPreset=mesh_resolution_preset,
         baseCellSize=base_cell_size,
         surfaceRefinementLevel=surface_refinement_level,
@@ -209,12 +220,80 @@ class OpenFoamWriterTests(unittest.TestCase):
             self.assertIn("solver          incompressibleFluid;", control_dict)
             self.assertIn("endTime         2500;", control_dict)
             self.assertIn("writeInterval   250;", control_dict)
+            self.assertIn("adjustTimeStep  no;", control_dict)
+            self.assertNotIn("adjustableRunTime", control_dict)
+            self.assertNotIn("maxCo", control_dict)
             self.assertIn("nu 1e-06;", physical_properties)
             self.assertFalse((case_dir / "0" / "T").exists())
             self.assertFalse((case_dir / "0" / "alphat").exists())
             self.assertFalse(
                 (case_dir / "constant" / "thermophysicalProperties").exists()
             )
+            fv_schemes = (case_dir / "system" / "fvSchemes").read_text()
+            fv_solution = (case_dir / "system" / "fvSolution").read_text()
+            self.assertIn("default steadyState;", fv_schemes)
+            self.assertIn(
+                "div(phi,U) bounded Gauss linearUpwind grad(U);",
+                fv_schemes,
+            )
+            self.assertIn("div(phi,k) bounded Gauss upwind;", fv_schemes)
+            self.assertIn("div(phi,omega) bounded Gauss upwind;", fv_schemes)
+            self.assertIn("nOuterCorrectors 1;", fv_solution)
+            self.assertIn("nCorrectors 2;", fv_solution)
+            self.assertIn("nNonOrthogonalCorrectors 2;", fv_solution)
+            self.assertIn('"(k|omega|epsilon|e|h)" 1e-4;', fv_solution)
+            self.assertIn("U 0.5;", fv_solution)
+            self.assertIn("k 0.5;", fv_solution)
+            self.assertIn("omega 0.5;", fv_solution)
+            self.assertIn('"(U|k|omega)Final" 1.0;', fv_solution)
+            self.assertNotIn("momentumPredictor yes;", fv_solution)
+            self.assertNotIn('"(U|p|k|omega)Final"', fv_solution)
+
+    def test_transient_writer_configures_time_control_and_pimple(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            case_dir = Path(temporary_directory)
+            generate_case(
+                case_dir,
+                make_config(
+                    None,
+                    time_mode=TimeMode.TRANSIENT,
+                    transient_end_time=2.5,
+                    time_step=0.001,
+                    max_courant=0.75,
+                    write_interval_seconds=0.1,
+                ),
+            )
+
+            control_dict = (case_dir / "system" / "controlDict").read_text()
+            fv_schemes = (case_dir / "system" / "fvSchemes").read_text()
+            fv_solution = (case_dir / "system" / "fvSolution").read_text()
+
+        self.assertIn("endTime         2.5;", control_dict)
+        self.assertIn("deltaT          0.001;", control_dict)
+        self.assertIn("writeControl    adjustableRunTime;", control_dict)
+        self.assertIn("writeInterval   0.1;", control_dict)
+        self.assertIn("adjustTimeStep  yes;", control_dict)
+        self.assertIn("maxCo           0.75;", control_dict)
+        self.assertNotIn("adjustTimeStep  no;", control_dict)
+        self.assertIn("default Euler;", fv_schemes)
+        self.assertIn("nOuterCorrectors 3;", fv_solution)
+        self.assertIn("nCorrectors 2;", fv_solution)
+        self.assertIn("nNonOrthogonalCorrectors 1;", fv_solution)
+        self.assertIn("momentumPredictor yes;", fv_solution)
+        self.assertIn("p 0.3;", fv_solution)
+        self.assertIn("U 0.7;", fv_solution)
+        self.assertIn("k 0.7;", fv_solution)
+        self.assertIn("omega 0.7;", fv_solution)
+        self.assertIn('"(U|p|k|omega)Final" 1.0;', fv_solution)
+        self.assertIn(
+            "div(phi,U) Gauss linearUpwind grad(U);",
+            fv_schemes,
+        )
+        self.assertIn("div(phi,k) Gauss upwind;", fv_schemes)
+        self.assertIn("div(phi,omega) Gauss upwind;", fv_schemes)
+        self.assertNotIn("bounded Gauss linearUpwind", fv_schemes)
+        self.assertNotIn("nOuterCorrectors 1;", fv_solution)
+        self.assertNotIn('"(U|k|omega)Final"', fv_solution)
 
     def test_compressible_writer_creates_absolute_pressure_and_temperature(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
