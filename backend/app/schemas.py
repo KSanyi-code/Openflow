@@ -178,7 +178,8 @@ class ProjectConfig(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
-    end_time: int = Field(default=1000, alias="endTime", ge=1, le=1_000_000_000)
+    iterations: int = Field(default=100, ge=1, le=1_000_000_000)
+    write_interval: int = Field(default=10, alias="writeInterval", ge=1)
     time_mode: TimeMode = Field(default=TimeMode.STEADY, alias="timeMode")
     transient_end_time: float = Field(
         default=1.0,
@@ -186,20 +187,20 @@ class ProjectConfig(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
-    time_step: float = Field(
+    delta_t: float = Field(
         default=0.001,
-        alias="timeStep",
+        alias="deltaT",
         gt=0,
         allow_inf_nan=False,
     )
     max_courant: float = Field(
-        default=1.0,
+        default=0.8,
         alias="maxCourant",
         gt=0,
         allow_inf_nan=False,
     )
     write_interval_seconds: float = Field(
-        default=0.05,
+        default=0.1,
         alias="writeIntervalSeconds",
         gt=0,
         allow_inf_nan=False,
@@ -246,6 +247,17 @@ class ProjectConfig(BaseModel):
     def migrate_legacy_case_settings(cls, value: object) -> object:
         if isinstance(value, dict):
             values = value.copy()
+            if "iterations" not in values:
+                legacy_end_time = values.pop("endTime", values.pop("end_time", None))
+                if legacy_end_time is not None:
+                    values["iterations"] = legacy_end_time
+            else:
+                values.pop("endTime", None)
+                values.pop("end_time", None)
+            if "writeInterval" not in values and "write_interval" not in values:
+                iterations = values.get("iterations", values.get("endTime", 100))
+                if isinstance(iterations, int) and iterations > 0:
+                    values["writeInterval"] = max(1, iterations // 10)
             values.pop("fluidPreset", None)
             values.pop("fluid_preset", None)
             legacy_density = values.pop(
@@ -358,6 +370,10 @@ class ProjectConfig(BaseModel):
             return values
         return value
 
+    @property
+    def end_time(self) -> int:
+        return self.iterations
+
     @field_validator("mesh_file")
     @classmethod
     def validate_mesh_file(cls, value: str | None) -> str | None:
@@ -454,12 +470,8 @@ class ProjectUpdateRequest(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
-    end_time: int | None = Field(
-        default=None,
-        alias="endTime",
-        ge=1,
-        le=1_000_000_000,
-    )
+    iterations: int | None = Field(default=None, ge=1, le=1_000_000_000)
+    write_interval: int | None = Field(default=None, alias="writeInterval", ge=1)
     time_mode: TimeMode | None = Field(default=None, alias="timeMode")
     transient_end_time: float | None = Field(
         default=None,
@@ -467,9 +479,9 @@ class ProjectUpdateRequest(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
-    time_step: float | None = Field(
+    delta_t: float | None = Field(
         default=None,
-        alias="timeStep",
+        alias="deltaT",
         gt=0,
         allow_inf_nan=False,
     )
@@ -485,6 +497,29 @@ class ProjectUpdateRequest(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
+    legacy_end_time: int | None = Field(
+        default=None,
+        alias="endTime",
+        ge=1,
+        le=1_000_000_000,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_end_time(cls, value: object) -> object:
+        if isinstance(value, dict):
+            values = value.copy()
+            if "iterations" not in values:
+                if "endTime" in values:
+                    values["iterations"] = values.pop("endTime")
+                elif "end_time" in values:
+                    values["iterations"] = values.pop("end_time")
+            return values
+        return value
+
+    @property
+    def end_time(self) -> int | None:
+        return self.iterations
 
     @model_validator(mode="before")
     @classmethod
@@ -540,12 +575,14 @@ class ProjectResponse(BaseModel):
     kinematic_viscosity: float = Field(alias="kinematicViscosity")
     flow_regime: FlowRegime = Field(alias="flowRegime")
     temperature_k: float = Field(alias="temperatureK")
-    end_time: int = Field(alias="endTime")
+    iterations: int
+    write_interval: int = Field(alias="writeInterval")
     time_mode: TimeMode = Field(alias="timeMode")
     transient_end_time: float = Field(alias="transientEndTime")
-    time_step: float = Field(alias="timeStep")
+    delta_t: float = Field(alias="deltaT")
     max_courant: float = Field(alias="maxCourant")
     write_interval_seconds: float = Field(alias="writeIntervalSeconds")
+    end_time: int = Field(alias="endTime")
     mesh_url: str | None = Field(alias="meshUrl")
     domain: DomainDimensions
     domain_min: Point3D = Field(alias="domainMin")
@@ -580,12 +617,3 @@ class SolverJobCreatedResponse(BaseModel):
     project_id: str = Field(alias="projectId")
     status: JobStatus
     events_url: str = Field(alias="eventsUrl")
-
-
-class SolverMetrics(BaseModel):
-    time: float
-    progress_percent: float = Field(alias="progressPercent", ge=0, le=100)
-    eta_seconds: float | None = Field(default=None, alias="etaSeconds", ge=0)
-    residuals: dict[str, float] = Field(default_factory=dict)
-    courant_mean: float | None = Field(default=None, alias="courantMean", ge=0)
-    courant_max: float | None = Field(default=None, alias="courantMax", ge=0)

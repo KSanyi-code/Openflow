@@ -62,10 +62,12 @@ export interface Project {
   kinematicViscosity: number;
   flowRegime: FlowRegime;
   temperatureK: number;
-  endTime: number;
+  iterations: number;
+  endTime?: number;
+  writeInterval: number;
   timeMode: TimeMode;
   transientEndTime: number;
-  timeStep: number;
+  deltaT: number;
   maxCourant: number;
   writeIntervalSeconds: number;
   meshResolutionPreset: MeshResolutionPreset;
@@ -101,20 +103,6 @@ export interface SolverJob {
   projectId: string;
   status: SolverJobStatus;
   eventsUrl: string;
-}
-
-export interface SolverMetrics {
-  time: number;
-  progressPercent: number;
-  etaSeconds: number | null;
-  residuals: Record<string, number>;
-  courantMean: number | null;
-  courantMax: number | null;
-}
-
-export interface ResidualSample {
-  time: number;
-  residuals: Record<string, number>;
 }
 
 export interface ParaViewLaunchResult {

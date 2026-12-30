@@ -30,6 +30,7 @@ from .schemas import (
     SolverJobCreatedResponse,
     SolverJobResponse,
     SystemStatusResponse,
+    TimeMode,
 )
 from .services.project_manager import (
     InvalidGeometryError,
@@ -228,11 +229,9 @@ async def run_project(project_id: str) -> SolverJobCreatedResponse:
             case_dir,
             has_mesh,
             solver_name,
-            (
-                project.transient_end_time
-                if project.time_mode.value == "transient"
-                else project.end_time
-            ),
+            project.transient_end_time
+            if project.time_mode is TimeMode.TRANSIENT
+            else float(project.iterations),
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

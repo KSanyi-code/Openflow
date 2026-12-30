@@ -49,7 +49,7 @@ import {
 } from 'lucide-react';
 import { Brand } from '../components/Brand';
 import { ErrorNotice } from '../components/ErrorNotice';
-import { ResidualChart } from '../components/ResidualChart';
+import { ResidualChart, type ResidualPoint } from '../components/ResidualChart';
 import { StatusBadge } from '../components/StatusBadge';
 import { projectsApi, resolveApiUrl } from '../services/api';
 import {
@@ -64,12 +64,10 @@ import {
   type MeshResolutionPreset,
   type ModelTransform,
   type Project,
-  type ResidualSample,
+  type TimeMode,
   type SolverJob,
   type SolverJobStatus,
-  type SolverMetrics,
   type SolverStatus,
-  type TimeMode,
 } from '../types';
 
 type Section = 'Model' | 'Boundaries' | 'Boundary Conditions' | 'Simulation' | 'View';
@@ -81,6 +79,13 @@ const sections: { label: Section; shortLabel: string; icon: typeof Layers3 }[] =
   { label: 'Simulation', shortLabel: 'Solver', icon: Activity },
   { label: 'View', shortLabel: 'View', icon: Eye },
 ];
+
+interface SolverMetrics extends ResidualPoint {
+  progressPercent: number;
+  etaSeconds: number | null;
+  courantMean?: number;
+  courantMax?: number;
+}
 
 const faceLabels: Record<DomainFace, string> = {
   minX: 'X minimum',
@@ -122,30 +127,6 @@ function calculateCellCounts(
     cellsY: countForLength(domain.y),
     cellsZ: countForLength(domain.z),
   };
-}
-
-function formatEta(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds)) return 'Estimating';
-  const remaining = Math.max(0, Math.round(seconds));
-  const minutes = Math.floor(remaining / 60);
-  const wholeSeconds = remaining % 60;
-  return minutes > 0
-    ? `${minutes}:${wholeSeconds.toString().padStart(2, '0')}`
-    : `${wholeSeconds}s`;
-}
-
-const MAX_RESIDUAL_SAMPLES = 2_000;
-
-function retainEvenlySpacedResidualHistory(
-  samples: ResidualSample[],
-): ResidualSample[] {
-  if (samples.length <= MAX_RESIDUAL_SAMPLES) return samples;
-
-  const lastIndex = samples.length - 1;
-  const stride = lastIndex / (MAX_RESIDUAL_SAMPLES - 1);
-  return Array.from({ length: MAX_RESIDUAL_SAMPLES }, (_, index) =>
-    samples[Math.round(index * stride)],
-  );
 }
 
 function DomainBox({
@@ -595,15 +576,18 @@ export function WorkspacePage({
     project.flowRegime ?? 'incompressible',
   );
   const [temperatureK, setTemperatureK] = useState(project.temperatureK ?? 300);
-  const [endTime, setEndTime] = useState(project.endTime ?? 1000);
   const [timeMode, setTimeMode] = useState<TimeMode>(project.timeMode ?? 'steady');
+  const [iterations, setIterations] = useState(
+    project.iterations ?? project.endTime ?? 100,
+  );
+  const [writeInterval, setWriteInterval] = useState(project.writeInterval ?? 10);
   const [transientEndTime, setTransientEndTime] = useState(
     project.transientEndTime ?? 1.0,
   );
-  const [timeStep, setTimeStep] = useState(project.timeStep ?? 0.001);
-  const [maxCourant, setMaxCourant] = useState(project.maxCourant ?? 1.0);
+  const [deltaT, setDeltaT] = useState(project.deltaT ?? 0.001);
+  const [maxCourant, setMaxCourant] = useState(project.maxCourant ?? 0.8);
   const [writeIntervalSeconds, setWriteIntervalSeconds] = useState(
-    project.writeIntervalSeconds ?? 0.05,
+    project.writeIntervalSeconds ?? 0.1,
   );
   const [meshResolutionPreset, setMeshResolutionPreset] =
     useState<MeshResolutionPreset>(project.meshResolutionPreset ?? 'medium');
@@ -635,8 +619,8 @@ export function WorkspacePage({
     null,
   );
   const [solverLogs, setSolverLogs] = useState<string[]>([]);
-  const [solverMetrics, setSolverMetrics] = useState<SolverMetrics | null>(null);
-  const [residualSamples, setResidualSamples] = useState<ResidualSample[]>([]);
+  const [solverMetrics, setSolverMetrics] = useState<SolverMetrics[]>([]);
+  const [solverProgress, setSolverProgress] = useState<SolverMetrics | null>(null);
   const [caseStatus, setCaseStatus] = useState<SolverStatus>(project.status);
   const [paraviewPid, setParaviewPid] = useState<number | null>(null);
   const hasValidCellCounts = [cellsX, cellsY, cellsZ].every(
@@ -648,7 +632,8 @@ export function WorkspacePage({
   const exceedsCellWarningThreshold =
     estimatedBaseCellCount !== null &&
     estimatedBaseCellCount > BigInt(1_500_000);
-  const telemetryTarget = timeMode === 'transient' ? transientEndTime : endTime;
+  const targetSimulationTime =
+    timeMode === 'steady' ? iterations : transientEndTime;
 
   useEffect(() => {
     if (!solverJob) return;
@@ -683,19 +668,18 @@ export function WorkspacePage({
       }
     };
     const onMetrics = (event: Event) => {
-      const payload = JSON.parse(
-        (event as MessageEvent<string>).data,
-      ) as SolverMetrics;
-      if (!Number.isFinite(payload.time)) return;
-      setSolverMetrics(payload);
-      if (payload.residuals && Object.keys(payload.residuals).length > 0) {
-        setResidualSamples((current) =>
-          retainEvenlySpacedResidualHistory([
-            ...current,
-            { time: payload.time, residuals: payload.residuals },
-          ]),
-        );
+      const payload = JSON.parse((event as MessageEvent<string>).data) as
+        Partial<SolverMetrics>;
+      if (
+        typeof payload.time !== 'number' ||
+        typeof payload.progressPercent !== 'number' ||
+        !payload.residuals
+      ) {
+        return;
       }
+      const point = payload as SolverMetrics;
+      setSolverMetrics((current) => [...current, point]);
+      setSolverProgress(point);
     };
     stream.addEventListener('log', onLog);
     stream.addEventListener('status', onStatus);
@@ -907,17 +891,8 @@ export function WorkspacePage({
     setSaved(false);
   }
 
-  function updateEndTime(value: number) {
-    setEndTime(value);
-    setCaseStatus('ready');
-    setSaved(false);
-  }
-
-  function updateTransientSetting(
-    setter: (value: number) => void,
-    value: number,
-  ) {
-    setter(value);
+  function updateIterations(value: number) {
+    setIterations(value);
     setCaseStatus('ready');
     setSaved(false);
   }
@@ -949,17 +924,21 @@ export function WorkspacePage({
       setError('Temperature must be greater than zero kelvin.');
       return false;
     }
-    if (timeMode === 'steady' && (!Number.isInteger(endTime) || endTime < 1)) {
-      setError('Simulation length must be a positive whole number of iterations.');
-      return false;
-    }
-    if (
-      timeMode === 'transient' &&
-      [transientEndTime, timeStep, maxCourant, writeIntervalSeconds].some(
+    if (timeMode === 'steady') {
+      if (!Number.isInteger(iterations) || iterations < 1) {
+        setError('Simulation length must be a positive whole number of iterations.');
+        return false;
+      }
+      if (!Number.isInteger(writeInterval) || writeInterval < 1) {
+        setError('Write interval must be a positive whole number of iterations.');
+        return false;
+      }
+    } else if (
+      [transientEndTime, deltaT, maxCourant, writeIntervalSeconds].some(
         (value) => !Number.isFinite(value) || value <= 0,
       )
     ) {
-      setError('Transient duration, time step, Courant number, and frame interval must be greater than zero.');
+      setError('Transient time settings must be finite values greater than zero.');
       return false;
     }
     if (
@@ -1008,10 +987,11 @@ export function WorkspacePage({
         kinematicViscosity,
         flowRegime,
         temperatureK,
-        endTime,
+        iterations,
+        writeInterval,
         timeMode,
         transientEndTime,
-        timeStep,
+        deltaT,
         maxCourant,
         writeIntervalSeconds,
         meshResolutionPreset,
@@ -1054,10 +1034,11 @@ export function WorkspacePage({
 
   async function startSolver() {
     setError(null);
-    if (!saved && !(await save())) return;
+    const savedSuccessfully = await save();
+    if (!savedSuccessfully) return;
     setSolverLogs([]);
-    setSolverMetrics(null);
-    setResidualSamples([]);
+    setSolverMetrics([]);
+    setSolverProgress(null);
     setSolverJobStatus('queued');
     try {
       const job = await projectsApi.startSolver(project.id);
@@ -1637,7 +1618,7 @@ export function WorkspacePage({
                         <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
                           Simulation mode
                         </span>
-                        <div className="grid grid-cols-2 gap-1 rounded border border-[#303741] bg-[#0c0f13] p-1">
+                        <div className="grid grid-cols-2 rounded border border-[#303741] bg-[#0c0f13] p-0.5">
                           {([
                             ['steady', 'Steady-State'],
                             ['transient', 'Transient'],
@@ -1651,10 +1632,10 @@ export function WorkspacePage({
                                 setCaseStatus('ready');
                                 setSaved(false);
                               }}
-                              className={`h-7 rounded text-[10px] transition ${
+                              className={`h-7 rounded text-[10px] ${
                                 timeMode === mode
-                                  ? 'border border-cyan-800 bg-cyan-950/50 text-cyan-200'
-                                  : 'border border-transparent text-slate-500 hover:text-slate-300'
+                                  ? 'border border-cyan-800 bg-cyan-950/60 text-cyan-200'
+                                  : 'text-slate-500 hover:text-slate-300'
                               }`}
                             >
                               {label}
@@ -1728,10 +1709,10 @@ export function WorkspacePage({
                         </label>
                       )}
                       {timeMode === 'steady' ? (
-                        <div>
+                        <>
                         <label className="block">
                           <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
-                            Simulation length (iterations)
+                            Simulation length
                           </span>
                           <div className="flex h-9 items-center rounded border border-[#303741] bg-[#0c0f13] focus-within:border-cyan-800">
                             <input
@@ -1739,9 +1720,9 @@ export function WorkspacePage({
                               min="1"
                               max="1000000000"
                               step="1"
-                              value={endTime}
+                              value={iterations}
                               onChange={(event) =>
-                                updateEndTime(Number(event.target.value))
+                                updateIterations(Number(event.target.value))
                               }
                               className="mono min-w-0 flex-1 bg-transparent px-2.5 text-xs text-slate-200 outline-none"
                             />
@@ -1755,9 +1736,9 @@ export function WorkspacePage({
                             <button
                               type="button"
                               key={preset}
-                              onClick={() => updateEndTime(preset)}
+                              onClick={() => updateIterations(preset)}
                               className={`h-6 flex-1 rounded border mono text-[9px] ${
-                                endTime === preset
+                                iterations === preset
                                   ? 'border-cyan-800 bg-cyan-950/50 text-cyan-300'
                                   : 'border-[#303741] bg-[#11161b] text-slate-500 hover:text-slate-300'
                               }`}
@@ -1766,18 +1747,36 @@ export function WorkspacePage({
                             </button>
                           ))}
                         </div>
-                        </div>
+                        <label className="block">
+                          <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                            Write interval
+                          </span>
+                          <div className="flex h-9 items-center rounded border border-[#303741] bg-[#0c0f13] focus-within:border-cyan-800">
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              value={writeInterval}
+                              onChange={(event) => {
+                                setWriteInterval(Number(event.target.value));
+                                setCaseStatus('ready');
+                                setSaved(false);
+                              }}
+                              className="mono min-w-0 flex-1 bg-transparent px-2.5 text-xs text-slate-200 outline-none"
+                            />
+                            <span className="mono px-2 text-[10px] text-slate-600">
+                              iterations
+                            </span>
+                          </div>
+                        </label>
+                        </>
                       ) : (
-                        <div className="space-y-3">
+                        <>
                           {([
                             ['Duration (s)', transientEndTime, setTransientEndTime],
-                            ['Initial time step (s)', timeStep, setTimeStep],
+                            ['Initial time step (s)', deltaT, setDeltaT],
                             ['Max Courant number', maxCourant, setMaxCourant],
-                            [
-                              'Save frame interval (s)',
-                              writeIntervalSeconds,
-                              setWriteIntervalSeconds,
-                            ],
+                            ['Save frame interval (s)', writeIntervalSeconds, setWriteIntervalSeconds],
                           ] as const).map(([label, value, setter]) => (
                             <label className="block" key={label}>
                               <span className="mb-1.5 block text-[10px] font-medium uppercase tracking-wider text-slate-500">
@@ -1785,24 +1784,22 @@ export function WorkspacePage({
                               </span>
                               <input
                                 type="number"
-                                min="0.000001"
+                                min="0"
                                 step="any"
                                 value={value}
-                                onChange={(event) =>
-                                  updateTransientSetting(
-                                    setter,
-                                    Number(event.target.value),
-                                  )
-                                }
+                                onChange={(event) => {
+                                  setter(Number(event.target.value));
+                                  setCaseStatus('ready');
+                                  setSaved(false);
+                                }}
                                 className="mono h-9 w-full rounded border border-[#303741] bg-[#0c0f13] px-2.5 text-xs text-slate-200 outline-none focus:border-cyan-800"
                               />
                             </label>
                           ))}
-                          <p className="rounded border border-cyan-900/40 bg-cyan-950/20 p-2.5 text-[9px] leading-4 text-cyan-200/70">
-                            Save frames are written at the selected interval. Press
-                            Play in ParaView to animate time-varying vortices.
+                          <p className="rounded border border-[#252b32] bg-[#0d1014] p-2.5 text-[9px] leading-4 text-slate-500">
+                            Press Play in ParaView to animate the time-varying flow field.
                           </p>
-                        </div>
+                        </>
                       )}
                     </div>
                     <div className="mt-3 space-y-2 rounded border border-[#252b32] bg-[#0d1014] p-3">
@@ -1818,19 +1815,16 @@ export function WorkspacePage({
                             : 'fluid'}
                         </span>
                       </div>
-                      {timeMode === 'steady' ? (
-                        <div className="flex justify-between text-[10px]">
-                          <span className="text-slate-500">Iterations</span>
-                          <span className="mono text-slate-300">{endTime}</span>
-                        </div>
-                      ) : (
-                        <div className="flex justify-between text-[10px]">
-                          <span className="text-slate-500">Duration</span>
-                          <span className="mono text-slate-300">
-                            {transientEndTime} s
-                          </span>
-                        </div>
-                      )}
+                      <div className="flex justify-between text-[10px]">
+                        <span className="text-slate-500">
+                          {timeMode === 'steady' ? 'Iterations' : 'Duration'}
+                        </span>
+                        <span className="mono text-slate-300">
+                          {timeMode === 'steady'
+                            ? iterations
+                            : `${transientEndTime} s`}
+                        </span>
+                      </div>
                       <div className="flex justify-between text-[10px]">
                         <span className="text-slate-500">Parallel workers</span>
                         <span className="mono text-slate-300">Detected CPU cores</span>
@@ -1838,55 +1832,56 @@ export function WorkspacePage({
                     </div>
                   </div>
                   <div className="rounded border border-[#292f37] bg-[#11161b] p-3">
-                    <div className="mb-3 rounded border border-[#252b32] bg-[#0d1014] p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10px] font-medium text-slate-300">
-                          Simulation progress
-                        </span>
-                        <span className="mono text-[9px] text-cyan-300">
-                          {(solverMetrics?.progressPercent ?? 0).toFixed(1)}%
-                        </span>
-                      </div>
-                      <div
-                        role="progressbar"
-                        aria-label="Simulation progress"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={solverMetrics?.progressPercent ?? 0}
-                        className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#242b33]"
-                      >
-                        <div
-                          className="h-full rounded-full bg-cyan-500 transition-[width] duration-300"
-                          style={{
-                            width: `${Math.min(
-                              100,
-                              Math.max(0, solverMetrics?.progressPercent ?? 0),
-                            )}%`,
-                          }}
-                        />
-                      </div>
-                      <div className="mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[9px] text-slate-500">
-                        <span>
-                          {timeMode === 'transient' ? 'Time' : 'Iteration'}{' '}
-                          {(solverMetrics?.time ?? 0).toPrecision(4)} /{' '}
-                          {telemetryTarget}
-                          {timeMode === 'transient' ? ' s' : ''}
-                        </span>
-                        <span>ETA {formatEta(solverMetrics?.etaSeconds ?? null)}</span>
-                        {timeMode === 'transient' &&
-                          solverMetrics?.courantMax !== null &&
-                          solverMetrics?.courantMax !== undefined && (
-                            <span className="rounded border border-amber-800/60 bg-amber-950/30 px-1.5 py-0.5 text-amber-300">
-                              Max Courant {solverMetrics.courantMax.toPrecision(3)}
-                            </span>
-                          )}
-                      </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                        Solver progress
+                      </span>
+                      <span className="mono text-[10px] text-cyan-300">
+                        {(solverProgress?.progressPercent ?? 0).toFixed(1)}%
+                      </span>
                     </div>
-                    <ResidualChart
-                      samples={residualSamples}
-                      timeLabel={timeMode === 'transient' ? 'time (s)' : 'iteration'}
-                      targetTime={telemetryTarget}
-                    />
+                    <div
+                      role="progressbar"
+                      aria-label="Simulation progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={solverProgress?.progressPercent ?? 0}
+                      className="mt-2 h-1.5 overflow-hidden rounded bg-[#252b32]"
+                    >
+                      <div
+                        className="h-full rounded bg-cyan-500 transition-[width] duration-300"
+                        style={{
+                          width: `${solverProgress?.progressPercent ?? 0}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[9px] text-slate-500">
+                      <span>
+                        Time {solverProgress?.time.toPrecision(5) ?? '0'} /{' '}
+                        {targetSimulationTime}
+                        {timeMode === 'transient' ? ' s' : ' iter'}
+                      </span>
+                      <span>
+                        ETA{' '}
+                        {solverProgress?.etaSeconds == null
+                          ? '—'
+                          : `${Math.ceil(solverProgress.etaSeconds)} s`}
+                      </span>
+                      {timeMode === 'transient' &&
+                        solverProgress?.courantMax !== undefined && (
+                          <span className="rounded border border-amber-900/70 bg-amber-950/30 px-1.5 py-0.5 text-amber-300">
+                            Max Courant {solverProgress.courantMax.toPrecision(3)}
+                          </span>
+                        )}
+                    </div>
+                  </div>
+                  <ResidualChart
+                    points={solverMetrics}
+                    xAxisLabel={
+                      timeMode === 'steady' ? 'Iteration' : 'Time (s)'
+                    }
+                  />
+                  <div className="rounded border border-[#292f37] bg-[#11161b] p-3">
                     <div className="flex items-center justify-between text-[10px]">
                       <span className="flex items-center gap-2 font-medium text-slate-300">
                         <Terminal size={13} className="text-slate-500" />

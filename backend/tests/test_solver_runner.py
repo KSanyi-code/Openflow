@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.schemas import JobStatus, SolverStatus
-from app.services.solver_runner import OpenFOAMLogParser, SolverRunner
+from app.services.solver_runner import SolverLogParser, SolverRunner
 
 
 FAKE_OPENFOAM_BASHRC = """\
@@ -17,48 +17,22 @@ snappyHexMesh() { printf 'fake-snappyHexMesh %s\\n' "$*"; }
 decomposePar() { printf 'fake-decomposePar %s\\n' "$*"; }
 mpirun() {
     printf 'fake-mpirun %s HWLOC=%s\\n' "$*" "$HWLOC_COMPONENTS"
-    printf 'Time = 0.1\\nCourant Number mean: 0.1 max: 0.2\\nSolving for Ux, Initial residual = 1e-3\\n'
+    while [ "$#" -gt 0 ] && [ "$1" != "foamRun" ]; do shift; done
+    if [ "$#" -gt 0 ]; then "$@"; fi
+}
+foamRun() {
+    printf 'Time = 0\\n'
+    printf 'Courant Number mean: 0.02 max: 0.12\\n'
+    printf 'Solving for Ux, Initial residual = 0.25, Final residual = 0.01, No Iterations 2\\n'
+    printf 'Solving for p, Initial residual = 0.8, Final residual = 0.02, No Iterations 3\\n'
+    printf 'Time = 0.1\\n'
+    printf 'Solving for omega, Initial residual = 0.004, Final residual = 0.001, No Iterations 1\\n'
 }
 reconstructPar() { printf 'fake-reconstructPar\\n'; }
 """
 
 
 class SolverRunnerTests(unittest.IsolatedAsyncioTestCase):
-    def test_parser_extracts_time_courant_and_step_residuals(self) -> None:
-        parser = OpenFOAMLogParser(target_end_time=0.5)
-
-        initial = parser.parse_line("Time = 1.25e-1s")
-        self.assertEqual(len(initial), 1)
-        self.assertAlmostEqual(initial[0].time, 0.125)
-        self.assertAlmostEqual(initial[0].progress_percent, 25.0)
-
-        parser.parse_line("Courant Number mean: 2.5e-2 max: 8.0e-1")
-        parser.parse_line("Solving for Ux, Initial residual = 1.0e-3")
-        parser.parse_line("Solving for p, Initial residual = 4.2e-5")
-        next_time = parser.parse_line("Time = 2.5e-1")
-
-        completed_step = next_time[0]
-        self.assertEqual(completed_step.time, 0.125)
-        self.assertEqual(
-            completed_step.residuals,
-            {"Ux": 1.0e-3, "p": 4.2e-5},
-        )
-        self.assertEqual(completed_step.courant_mean, 2.5e-2)
-        self.assertEqual(completed_step.courant_max, 8.0e-1)
-        self.assertEqual(next_time[1].time, 0.25)
-        self.assertEqual(next_time[1].residuals, {})
-
-        final_step = parser.flush()
-        self.assertIsNotNone(final_step)
-        assert final_step is not None
-        self.assertEqual(final_step.time, 0.25)
-        self.assertEqual(final_step.progress_percent, 50.0)
-
-    def test_parser_clamps_progress_after_target_time(self) -> None:
-        parser = OpenFOAMLogParser(target_end_time=0.25)
-        metrics = parser.parse_line("Time = 0.5")
-        self.assertEqual(metrics[-1].progress_percent, 100.0)
-
     async def test_runs_mesh_steps_and_streams_combined_logs(self) -> None:
         await self._run_case(has_mesh=True)
 
@@ -67,6 +41,56 @@ class SolverRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uses_compressible_solver_for_compressible_case(self) -> None:
         await self._run_case(has_mesh=False, solver_name="fluid")
+
+    async def test_removes_stale_time_and_processor_directories_before_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            bashrc = temporary_path / "bashrc"
+            bashrc.write_text(FAKE_OPENFOAM_BASHRC, encoding="utf-8")
+            case_dir = temporary_path / "case"
+            case_dir.mkdir()
+            for name in ("0", "1", "2.5", "processor0", "processor12", "constant", "system"):
+                (case_dir / name).mkdir()
+            runner = SolverRunner(lambda _project_id, _status: None)
+
+            with patch("app.services.solver_runner.OPENFOAM_BASHRC", bashrc):
+                job = runner.create_job("case", case_dir, False)
+                self.assertTrue((case_dir / "0").is_dir())
+                self.assertTrue((case_dir / "constant").is_dir())
+                self.assertTrue((case_dir / "system").is_dir())
+                self.assertFalse((case_dir / "1").exists())
+                self.assertFalse((case_dir / "2.5").exists())
+                self.assertFalse((case_dir / "processor0").exists())
+                self.assertFalse((case_dir / "processor12").exists())
+                if job.task is None:
+                    self.fail("Solver job was not scheduled.")
+                await job.task
+
+            self.assertEqual(job.status, JobStatus.COMPLETED)
+
+    def test_log_parser_collects_time_courant_and_initial_residuals_per_step(self) -> None:
+        parser = SolverLogParser()
+        self.assertIsNone(parser.feed("Time = 0"))
+        parser.feed("Courant Number mean: 0.025 max: 1.2e-1")
+        parser.feed("Solving for Ux, Initial residual = 2.5e-2, Final residual = 0")
+        parser.feed("Solving for p, Initial residual = 7.0e-1, Final residual = 0")
+        first_step = parser.feed("Time = 1.25e-2s")
+        parser.feed("Solving for omega, Initial residual = 4.0e-4, Final residual = 0")
+        second_step = parser.flush()
+
+        self.assertEqual(
+            first_step,
+            {
+                "time": 0.0,
+                "residuals": {"Ux": 0.025, "p": 0.7},
+                "courantMean": 0.025,
+                "courantMax": 0.12,
+            },
+        )
+        self.assertEqual(
+            second_step,
+            {"time": 0.0125, "residuals": {"omega": 0.0004}},
+        )
 
     async def _run_case(
         self,
@@ -85,6 +109,10 @@ class SolverRunnerTests(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch("app.services.solver_runner.OPENFOAM_BASHRC", bashrc):
+                (case_dir / "0").mkdir()
+                (case_dir / "1").mkdir()
+                (case_dir / "processor0").mkdir()
+                (case_dir / "constant").mkdir()
                 job = runner.create_job(
                     "case",
                     case_dir,
@@ -105,8 +133,6 @@ class SolverRunnerTests(unittest.IsolatedAsyncioTestCase):
                 [SolverStatus.RUNNING, SolverStatus.COMPLETED],
             )
             self.assertIn("fake-blockMesh", stream)
-            self.assertIn("event: metrics", stream)
-            self.assertIn('"residuals":{"Ux":0.001}', stream)
             self.assertIn("fake-decomposePar -force", stream)
             self.assertNotIn("snappyHexMesh -overwrite", stream)
             self.assertIn(
@@ -116,6 +142,10 @@ class SolverRunnerTests(unittest.IsolatedAsyncioTestCase):
                 stream,
             )
             self.assertIn("fake-reconstructPar", stream)
+            self.assertIn("event: metrics", stream)
+            self.assertIn('"courantMax":0.12', stream)
+            self.assertIn('"Ux":0.25', stream)
+            self.assertIn('"omega":0.004', stream)
             if has_mesh:
                 self.assertIn("fake-surfaceFeatures", stream)
                 self.assertIn('"line":"fake-snappyHexMesh"', stream)

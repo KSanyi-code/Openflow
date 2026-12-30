@@ -151,24 +151,23 @@ def _write_control_dict(case_dir: Path, config: ProjectConfig) -> None:
         if config.flow_regime is FlowRegime.INCOMPRESSIBLE
         else "fluid"
     )
-    if config.time_mode is TimeMode.TRANSIENT:
-        run_control = f"""stopAt          endTime;
-endTime         {_number(config.transient_end_time)};
-deltaT          {_number(config.time_step)};
+    run_control = (
+        f"""endTime         {_number(config.transient_end_time)};
+deltaT          {_number(config.delta_t)};
 writeControl    adjustableRunTime;
 writeInterval   {_number(config.write_interval_seconds)};
 adjustTimeStep  yes;
 maxCo           {_number(config.max_courant)};"""
-    else:
-        run_control = f"""stopAt          endTime;
-endTime         {config.end_time};
+        if config.time_mode is TimeMode.TRANSIENT
+        else f"""endTime         {config.iterations};
 deltaT          1;
 writeControl    timeStep;
-writeInterval   {max(1, config.end_time // 10)};
-adjustTimeStep  no;"""
+writeInterval   {config.write_interval};"""
+    )
     content = _foam_header("system", "controlDict", "dictionary") + f"""solver          {solver};
 startFrom       startTime;
 startTime       0;
+stopAt          endTime;
 {run_control}
 purgeWrite      0;
 writeFormat     ascii;
@@ -182,12 +181,49 @@ runTimeModifiable true;
 
 
 def _write_fv_schemes(case_dir: Path, config: ProjectConfig) -> None:
-    if config.time_mode is TimeMode.TRANSIENT:
-        ddt_scheme = "Euler"
-    else:
-        ddt_scheme = "steadyState"
-    if config.flow_regime is FlowRegime.COMPRESSIBLE:
-        content = _foam_header("system", "fvSchemes", "dictionary") + f"""ddtSchemes
+    is_steady = config.time_mode is TimeMode.STEADY
+    is_compressible = config.flow_regime is FlowRegime.COMPRESSIBLE
+    is_steady_compressible = is_steady and is_compressible
+    transient = not is_steady
+    compressible = is_compressible
+    ddt_scheme = (
+        "localEuler"
+        if is_steady_compressible
+        else "Euler"
+        if transient
+        else "steadyState"
+    )
+    velocity_scheme = (
+        "Gauss linearUpwind grad(U)"
+        if transient
+        else "bounded Gauss linearUpwind grad(U)"
+    )
+    diffusion_scheme = (
+        "div(((rho*nuEff)*dev2(T(grad(U)))))"
+        if compressible
+        else "div((nuEff*dev2(T(grad(U)))))"
+    )
+    compressible_schemes = (
+        """    div(phi,e) bounded Gauss upwind;
+    div(phi,h) bounded Gauss upwind;
+    div(phi,K) bounded Gauss upwind;
+    div(phi,(p|rho)) bounded Gauss upwind;
+    div(phid,p) Gauss upwind;
+"""
+        if compressible
+        else ""
+    )
+    if is_steady_compressible:
+        velocity_scheme = "bounded Gauss upwind"
+        compressible_schemes = (
+            """    div(phi,e) bounded Gauss upwind;
+    div(phi,h) bounded Gauss upwind;
+    div(phi,K) bounded Gauss upwind;
+    div(phi,(p|rho)) bounded Gauss upwind;
+    div(phid,p) bounded Gauss upwind;
+"""
+        )
+    content = _foam_header("system", "fvSchemes", "dictionary") + f"""ddtSchemes
 {{
     default {ddt_scheme};
 }}
@@ -199,24 +235,15 @@ gradSchemes
     grad(U) $limited;
     grad(k) $limited;
     grad(omega) $limited;
-    grad(epsilon) $limited;
 }}
 
 divSchemes
 {{
     default none;
-    div(phi,U) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss linearUpwind grad(U);
-    div(phi,k) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
-    div(phi,omega) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
-    turbulence bounded Gauss limitedLinear 1;
-    div(phi,epsilon) $turbulence;
-    div(phi,e) $turbulence;
-    div(phi,h) $turbulence;
-    div(phi,K) $turbulence;
-    div(phi,Ekp) $turbulence;
-    div(phid,p) Gauss upwind;
-    div(phi,(p|rho)) bounded Gauss upwind;
-    div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;
+    div(phi,U) {velocity_scheme};
+    div(phi,k) bounded Gauss upwind;
+    div(phi,omega) bounded Gauss upwind;
+{compressible_schemes}    {diffusion_scheme} Gauss linear;
 }}
 
 laplacianSchemes
@@ -245,69 +272,120 @@ wallDist
     method meshWave;
 }}
 """
-    else:
-        content = _foam_header("system", "fvSchemes", "dictionary") + f"""ddtSchemes
-{{
-    default {ddt_scheme};
-}}
-
-gradSchemes
-{{
-    default Gauss linear;
-    limited cellLimited Gauss linear 1;
-    grad(U) $limited;
-    grad(k) $limited;
-    grad(omega) $limited;
-}}
-
-divSchemes
-{{
-    default none;
-    div(phi,U) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss linearUpwind grad(U);
-    turbulence bounded Gauss limitedLinear 1;
-    div(phi,k) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
-    div(phi,omega) {"" if config.time_mode is TimeMode.TRANSIENT else "bounded "}Gauss upwind;
-    div(phi,epsilon) $turbulence;
-    div((nuEff*dev2(T(grad(U))))) Gauss linear;
-}}
-
-laplacianSchemes
-{{
-    default Gauss linear corrected;
-}}
-
-interpolationSchemes
-{{
-    default linear;
-}}
-
-snGradSchemes
-{{
-    default corrected;
-}}
-
-wallDist
-{{
-    method meshWave;
-}}
-"""
     _write(case_dir / "system" / "fvSchemes", content)
 
 
 def _write_fv_solution(case_dir: Path, config: ProjectConfig) -> None:
-    fields = (
-        "rho|U|k|omega|epsilon|e|h"
-        if config.flow_regime is FlowRegime.COMPRESSIBLE
-        else "U|k|omega|epsilon"
+    is_steady = config.time_mode is TimeMode.STEADY
+    is_compressible = config.flow_regime is FlowRegime.COMPRESSIBLE
+    is_steady_compressible = is_steady and is_compressible
+    compressible = is_compressible
+    transient = not is_steady
+    solved_fields = ("U", "k", "omega")
+    field_solvers = []
+    for field in solved_fields:
+        field_solvers.append(
+            f"""    {field}
+    {{
+        solver smoothSolver;
+        smoother symGaussSeidel;
+        tolerance 1e-6;
+        relTol 0.1;
+    }}
+
+    {field}Final
+    {{
+        ${field};
+        relTol 0;
+    }}"""
+        )
+    density_solver = (
+        '    "rho.*"\n    {\n        solver diagonal;\n    }\n\n'
+        if compressible
+        else ""
     )
-    solvers = f"""solvers
+    energy_solver = (
+        '    "(e|h).*"\n'
+        "    {\n"
+        "        solver smoothSolver;\n"
+        "        smoother symGaussSeidel;\n"
+        "        tolerance 1e-06;\n"
+        "        relTol 0.1;\n"
+        "    }\n\n"
+        '    "(e|h).*Final"\n'
+        "    {\n"
+        "        solver smoothSolver;\n"
+        "        smoother symGaussSeidel;\n"
+        "        tolerance 1e-06;\n"
+        "        relTol 0;\n"
+        "    }\n\n"
+        if compressible
+        else ""
+    )
+    energy_relaxation = (
+        "        e 0.3;\n        h 0.3;\n"
+        if is_steady_compressible
+        else (
+            f'        "(e|h)" {"0.7" if transient else "0.5"};\n'
+            if compressible
+            else ""
+        )
+    )
+    final_relaxation = (
+        '        "(U|e|h|k|omega)Final" 1.0;'
+        if compressible
+        else '        "(U|k|omega)Final" 1.0;'
+    )
+    rho_relaxation = (
+        "        rho 0.5;\n"
+        if compressible and not transient and not is_steady_compressible
+        else ""
+    )
+    pressure_relaxation = "0.15" if is_steady_compressible else "0.3"
+    residual_control = (
+        """    residualControl
+    {
+        p 1e-4;
+        U 1e-4;
+        "(k|omega|e|h)" 1e-4;
+    }
+"""
+        if not transient
+        else ""
+    )
+    algorithm = (
+        "SIMPLE"
+        if not transient and not compressible
+        else "PIMPLE"
+    )
+    algorithm_settings = (
+        """    nOuterCorrectors 1;
+    nCorrectors 2;
+    nNonOrthogonalCorrectors 1;
+    maxCo 0.8;
+    maxDeltaT 10;
+    rDeltaTSmoothingCoeff 0.05;
+    rDeltaTDampingCoeff 0.5;
+"""
+        if is_steady_compressible
+        else
+        """    nNonOrthogonalCorrectors 2;
+    consistent yes;
+"""
+        if algorithm == "SIMPLE"
+        else f"""    nOuterCorrectors 1;
+    nCorrectors 2;
+    nNonOrthogonalCorrectors {1 if transient or is_steady_compressible else 2};
+"""
+    )
+    content = _foam_header("system", "fvSolution", "dictionary") + f"""solvers
 {{
     p
     {{
-        solver GAMG;
-        smoother GaussSeidel;
-        tolerance 1e-6;
-        relTol 0.1;
+        solver PCG;
+        preconditioner DIC;
+        tolerance 1e-06;
+        relTol 0.05;
     }}
 
     pFinal
@@ -321,82 +399,32 @@ def _write_fv_solution(case_dir: Path, config: ProjectConfig) -> None:
         $p;
     }}
 
-    "({fields})"
-    {{
-        solver smoothSolver;
-        smoother symGaussSeidel;
-        tolerance 1e-6;
-        relTol 0.1;
-    }}
+{chr(10).join(field_solvers)}
 
-    "({fields})Final"
+{density_solver}{energy_solver}}}
+
+{algorithm}
+{{
+{algorithm_settings}{"    momentumPredictor yes;" if transient or is_steady_compressible else ""}
+    pRefCell 0;
+    pRefValue {"101325" if compressible else "0"};
+{residual_control}}}
+
+relaxationFactors
+{{
+    fields
     {{
-        $U;
-        relTol 0;
+        p {pressure_relaxation};
+{rho_relaxation}    }}
+    equations
+    {{
+        U {"0.3" if is_steady_compressible else "0.7" if transient else "0.5"};
+{energy_relaxation}        k {"0.3" if is_steady_compressible else "0.7" if transient else "0.5"};
+        omega {"0.3" if is_steady_compressible else "0.7" if transient else "0.5"};
+{final_relaxation}
     }}
 }}
 """
-
-    if config.time_mode is TimeMode.TRANSIENT:
-        pimple = """PIMPLE
-{
-    nOuterCorrectors 3;
-    nCorrectors 2;
-    nNonOrthogonalCorrectors 1;
-    momentumPredictor yes;
-    pRefCell 0;
-    pRefValue 0;
-}
-"""
-        relaxation = """relaxationFactors
-{
-    fields
-    {
-        p 0.3;
-    }
-    equations
-    {
-        U 0.7;
-        k 0.7;
-        omega 0.7;
-        "(U|p|k|omega)Final" 1.0;
-    }
-}
-"""
-    else:
-        pimple = """PIMPLE
-{
-    nOuterCorrectors 1;
-    nCorrectors 2;
-    nNonOrthogonalCorrectors 2;
-    residualControl
-    {
-        p 1e-4;
-        U 1e-4;
-        "(k|omega|epsilon|e|h)" 1e-4;
-    }
-    pRefCell 0;
-    pRefValue 0;
-}
-"""
-        relaxation = """relaxationFactors
-{
-    fields
-    {
-        p 0.3;
-    }
-    equations
-    {
-        U 0.5;
-        k 0.5;
-        omega 0.5;
-        "(U|k|omega)Final" 1.0;
-    }
-}
-"""
-    content = _foam_header("system", "fvSolution", "dictionary") + (
-        solvers + pimple + relaxation
-    )
     _write(case_dir / "system" / "fvSolution", content)
 
 
@@ -413,6 +441,8 @@ def _condition_field(
     field: str,
     flow_regime: FlowRegime,
     face: DomainFace,
+    k_init: float,
+    omega_init: float,
 ) -> str:
     condition_type = condition.type
     if field == "U":
@@ -485,11 +515,17 @@ def _condition_field(
             BoundaryConditionType.VELOCITY_INLET,
             BoundaryConditionType.PRESSURE_INLET,
         ):
-            return "type fixedValue;\n        value uniform 0.00375;"
+            return f"type fixedValue;\n        value uniform {_number(k_init)};"
         if condition_type is BoundaryConditionType.WALL:
-            return "type kqRWallFunction;\n        value uniform 0.00375;"
+            return f"type kqRWallFunction;\n        value uniform {_number(k_init)};"
         if condition_type is BoundaryConditionType.SYMMETRY:
             return "type symmetryPlane;"
+        if condition_type is BoundaryConditionType.OUTLET:
+            return (
+                "type inletOutlet;\n"
+                f"        inletValue uniform {_number(k_init)};\n"
+                f"        value uniform {_number(k_init)};"
+            )
         return "type zeroGradient;"
 
     if field == "omega":
@@ -497,15 +533,29 @@ def _condition_field(
             BoundaryConditionType.VELOCITY_INLET,
             BoundaryConditionType.PRESSURE_INLET,
         ):
-            return "type fixedValue;\n        value uniform 1;"
+            return f"type fixedValue;\n        value uniform {_number(omega_init)};"
         if condition_type is BoundaryConditionType.WALL:
-            return "type omegaWallFunction;\n        value uniform 1;"
+            return f"type omegaWallFunction;\n        value uniform {_number(omega_init)};"
         if condition_type is BoundaryConditionType.SYMMETRY:
             return "type symmetryPlane;"
+        if condition_type is BoundaryConditionType.OUTLET:
+            return (
+                "type inletOutlet;\n"
+                f"        inletValue uniform {_number(omega_init)};\n"
+                f"        value uniform {_number(omega_init)};"
+            )
         return "type zeroGradient;"
 
     if field == "alphat":
-        return "type zeroGradient;"
+        if condition_type is BoundaryConditionType.SYMMETRY:
+            return "type symmetryPlane;"
+        if condition_type is BoundaryConditionType.WALL:
+            return (
+                "type compressible::alphatWallFunction;\n"
+                "        Prt 0.85;\n"
+                "        value uniform 0;"
+            )
+        return "type calculated;\n        value uniform 0;"
 
     if condition_type is BoundaryConditionType.WALL:
         return "type nutkWallFunction;\n        value uniform 0;"
@@ -523,6 +573,8 @@ def _write_initial_field(
     internal_value: str,
     mesh_present: bool,
     flow_regime: FlowRegime,
+    k_init: float,
+    omega_init: float,
 ) -> None:
     patch_entries = []
     for face in FACE_VERTICES:
@@ -532,7 +584,7 @@ def _write_initial_field(
         )
         patch_entries.append(
             f"    {face.value}\n    {{\n        "
-            f"{_condition_field(condition, field, flow_regime, face)}\n    }}"
+            f"{_condition_field(condition, field, flow_regime, face, k_init, omega_init)}\n    }}"
         )
     if mesh_present:
         wall_field = _condition_field(
@@ -540,6 +592,8 @@ def _write_initial_field(
             field,
             flow_regime,
             DomainFace.MIN_X,
+            k_init,
+            omega_init,
         )
         patch_entries.append(
             f"    {STL_PATCH_NAME}\n    {{\n        {wall_field}\n    }}"
@@ -565,6 +619,20 @@ def _write_initial_fields(
     mesh_present: bool,
 ) -> None:
     compressible = config.flow_regime is FlowRegime.COMPRESSIBLE
+    inlet_velocity = max(
+        (
+            condition.velocity_magnitude
+            for condition in config.boundary_conditions.values()
+            if condition.type is BoundaryConditionType.VELOCITY_INLET
+        ),
+        default=0.0,
+    )
+    reference_velocity = max(1.0, inlet_velocity)
+    dimensions = config.domain_dimensions
+    length = max(0.1, min(dimensions.x, dimensions.y, dimensions.z) * 0.1)
+    turbulence_intensity = 0.05
+    k_init = max(1e-3, 1.5 * (reference_velocity * turbulence_intensity) ** 2)
+    omega_init = max(1.0, math.sqrt(k_init) / (0.09**0.25 * length))
     _write_initial_field(
         case_dir,
         config,
@@ -574,6 +642,8 @@ def _write_initial_fields(
         "(0 0 0)",
         mesh_present,
         config.flow_regime,
+        k_init,
+        omega_init,
     )
     _write_initial_field(
         case_dir,
@@ -584,6 +654,8 @@ def _write_initial_fields(
         "101325" if compressible else "0",
         mesh_present,
         config.flow_regime,
+        k_init,
+        omega_init,
     )
     _write_initial_field(
         case_dir,
@@ -591,9 +663,11 @@ def _write_initial_fields(
         "k",
         "volScalarField",
         "[0 2 -2 0 0 0 0]",
-        "0.00375",
+        _number(k_init),
         mesh_present,
         config.flow_regime,
+        k_init,
+        omega_init,
     )
     _write_initial_field(
         case_dir,
@@ -601,9 +675,11 @@ def _write_initial_fields(
         "omega",
         "volScalarField",
         "[0 0 -1 0 0 0 0]",
-        "1",
+        _number(omega_init),
         mesh_present,
         config.flow_regime,
+        k_init,
+        omega_init,
     )
     _write_initial_field(
         case_dir,
@@ -614,6 +690,8 @@ def _write_initial_fields(
         "0",
         mesh_present,
         config.flow_regime,
+        k_init,
+        omega_init,
     )
     if compressible:
         _write_initial_field(
@@ -625,6 +703,8 @@ def _write_initial_fields(
             "0",
             mesh_present,
             config.flow_regime,
+            k_init,
+            omega_init,
         )
         _write_temperature_field(case_dir, config, mesh_present)
     else:
@@ -663,7 +743,7 @@ def _write_temperature_field(
     content = (
         _foam_header("0", "T", "volScalarField")
         + f"""dimensions [temperature];
-internalField uniform {_number(config.temperature_k)};
+internalField uniform {_number(max(config.temperature_k, 200.0))};
 
 boundaryField
 {{
@@ -679,7 +759,7 @@ def _compressible_properties(object_name: str) -> str:
 {
     type hePsiThermo;
     mixture pureMixture;
-    transport const;
+    transport sutherland;
     thermo hConst;
     equationOfState perfectGas;
     specie specie;
@@ -699,8 +779,10 @@ mixture
     }
     transport
     {
-        mu 1.82e-05;
-        Pr 0.71;
+        mu 1.8e-05;
+        Pr 0.7;
+        As 1.458e-06;
+        Ts 110.4;
     }
 }
 """
@@ -733,9 +815,58 @@ RAS
 {
     model kOmegaSST;
     turbulence on;
+    printCoeffs on;
 }
 """
     _write(case_dir / "constant" / "momentumTransport", turbulence)
+    if config.flow_regime is FlowRegime.COMPRESSIBLE:
+        constraints = """limitp
+{
+    type    limitPressure;
+    min     10000;
+    max     1000000;
+}
+"""
+        velocity_constraint = """limitVelocity
+{
+    type    limitMag;
+    cellZone    all;
+    field       U;
+    max     1500;
+}
+"""
+        is_steady_compressible = config.time_mode is TimeMode.STEADY
+        constant_constraints = constraints
+        if is_steady_compressible:
+            constraints = constraints.replace(
+                "type    limitPressure;\n",
+                "type    limitPressure;\n    cellZone all;\n",
+            )
+            constant_constraints = constraints
+            temperature_constraint = """limitTemperature
+{
+    type    limitTemperature;
+    cellZone all;
+    min     100;
+    max     5000;
+}
+"""
+            constraints += temperature_constraint
+            constant_constraints += temperature_constraint
+            constraints += velocity_constraint
+            constant_constraints += velocity_constraint
+        _write(
+            case_dir / "system" / "fvConstraints",
+            _foam_header("system", "fvConstraints", "dictionary") + constraints,
+        )
+        _write(
+            case_dir / "constant" / "fvConstraints",
+            _foam_header("constant", "fvConstraints", "dictionary")
+            + constant_constraints,
+        )
+    else:
+        (case_dir / "system" / "fvConstraints").unlink(missing_ok=True)
+        (case_dir / "constant" / "fvConstraints").unlink(missing_ok=True)
 
 
 def _write_surface_features(
@@ -826,6 +957,7 @@ castellatedMeshControls
 
     insidePoint ({_number(inside_point[0])} {_number(inside_point[1])} {_number(inside_point[2])});
     nCellsBetweenLevels 3;
+    allowFreeStandingZoneFaces true;
 }}
 
 snapControls

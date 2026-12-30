@@ -2,97 +2,89 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
+import shutil
 import threading
-import time
-from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Deque, Literal
+from time import monotonic
+from typing import Callable, Literal
 from uuid import uuid4
 
-from ..schemas import JobStatus, SolverJobResponse, SolverMetrics, SolverStatus
+from ..schemas import JobStatus, SolverJobResponse, SolverStatus
 from .project_manager import ProjectConfigurationError, ProjectNotFoundError
 
 OPENFOAM_BASHRC = Path(
     os.environ.get("OPENFOAM_BASHRC", "/opt/openfoam14/etc/bashrc")
 )
-MAX_RETAINED_EVENTS = 2_000
 TERMINAL_JOB_STATUSES = {JobStatus.COMPLETED, JobStatus.FAILED}
 EventKind = Literal["log", "status", "reset", "metrics"]
-
 TIME_PATTERN = re.compile(r"^Time = ([0-9eE.+-]+)s?")
 COURANT_PATTERN = re.compile(
     r"Courant Number mean: ([0-9eE.+-]+) max: ([0-9eE.+-]+)"
 )
 RESIDUAL_PATTERN = re.compile(
-    r"Solving for (Ux|Uy|Uz|p|p_rgh|k|omega|e|h), "
-    r"Initial residual = ([0-9eE.+-]+)"
+    r"Solving for (Ux|Uy|Uz|p|p_rgh|k|omega|e|h), Initial residual = ([0-9eE.+-]+)"
 )
+NUMERIC_DIRECTORY_PATTERN = re.compile(r"^(?:\d+(?:\.\d*)?|\.\d+)$")
 
 
-@dataclass
-class OpenFOAMLogParser:
-    target_end_time: float
-    started_at: float = field(default_factory=time.monotonic)
-    current_time: float = 0.0
-    residuals: dict[str, float] = field(default_factory=dict)
-    courant_mean: float | None = None
-    courant_max: float | None = None
+class SolverLogParser:
+    def __init__(self) -> None:
+        self.current_time: float | None = None
+        self.residuals: dict[str, float] = {}
+        self.courant_mean: float | None = None
+        self.courant_max: float | None = None
 
-    def parse_line(self, line: str) -> list[SolverMetrics]:
-        events: list[SolverMetrics] = []
+    def feed(self, line: str) -> dict[str, object] | None:
+        completed: dict[str, object] | None = None
         time_match = TIME_PATTERN.match(line)
         if time_match:
-            next_time = float(time_match.group(1))
-            if self.residuals:
-                events.append(self._snapshot())
-                self.residuals.clear()
-            self.current_time = next_time
-            events.append(self._snapshot())
-            return events
+            completed = self.flush()
+            parsed_time = float(time_match.group(1))
+            self.current_time = parsed_time if math.isfinite(parsed_time) else None
+            return completed
 
         courant_match = COURANT_PATTERN.search(line)
         if courant_match:
-            self.courant_mean = float(courant_match.group(1))
-            self.courant_max = float(courant_match.group(2))
-            return events
+            mean, maximum = map(float, courant_match.groups())
+            if math.isfinite(mean) and math.isfinite(maximum):
+                self.courant_mean = mean
+                self.courant_max = maximum
 
         residual_match = RESIDUAL_PATTERN.search(line)
         if residual_match:
-            self.residuals[residual_match.group(1)] = float(residual_match.group(2))
-        return events
+            field_name, value = residual_match.groups()
+            residual = float(value)
+            if math.isfinite(residual):
+                self.residuals[field_name] = residual
+        return completed
 
-    def flush(self) -> SolverMetrics | None:
-        if not self.residuals and self.current_time == 0:
+    def flush(self) -> dict[str, object] | None:
+        if self.current_time is None or not (
+            self.residuals or self.courant_mean is not None
+        ):
+            self.residuals = {}
+            self.courant_mean = None
+            self.courant_max = None
             return None
-        snapshot = self._snapshot()
-        self.residuals.clear()
-        return snapshot
 
-    def _snapshot(self) -> SolverMetrics:
-        progress = (
-            min(100.0, max(0.0, self.current_time / self.target_end_time * 100))
-            if self.target_end_time > 0
-            else 0.0
-        )
-        elapsed = max(0.0, time.monotonic() - self.started_at)
-        eta = (
-            elapsed * max(0.0, self.target_end_time - self.current_time) / self.current_time
-            if self.current_time > 0
-            else None
-        )
-        return SolverMetrics(
-            time=self.current_time,
-            progressPercent=progress,
-            etaSeconds=eta,
-            residuals=self.residuals.copy(),
-            courantMean=self.courant_mean,
-            courantMax=self.courant_max,
-        )
+        result: dict[str, object] = {
+            "time": self.current_time,
+            "residuals": self.residuals.copy(),
+        }
+        if self.courant_mean is not None:
+            result["courantMean"] = self.courant_mean
+        if self.courant_max is not None:
+            result["courantMax"] = self.courant_max
+        self.residuals = {}
+        self.courant_mean = None
+        self.courant_max = None
+        return result
 
 
 @dataclass(frozen=True)
@@ -108,16 +100,14 @@ class SolverJob:
     project_id: str
     status: JobStatus
     started_at: datetime
-    target_end_time: float = 1.0
-    events: Deque[SolverEvent] = field(
-        default_factory=lambda: deque(maxlen=MAX_RETAINED_EVENTS)
-    )
+    events: list[SolverEvent] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     return_code: int | None = None
     finished_at: datetime | None = None
     task: asyncio.Task[None] | None = None
     process: asyncio.subprocess.Process | None = None
     next_event_id: int = 1
+    started_monotonic: float = field(default_factory=monotonic)
 
 
 class SolverRunner:
@@ -146,7 +136,7 @@ class SolverRunner:
         case_dir: Path,
         has_mesh: bool,
         solver_name: Literal["incompressibleFluid", "fluid"] = "incompressibleFluid",
-        target_end_time: float = 1.0,
+        target_end_time: float = 100.0,
     ) -> SolverJob:
         with self._lock:
             if self.has_active_job(project_id):
@@ -157,18 +147,24 @@ class SolverRunner:
                 raise FileNotFoundError(
                     f"OpenFOAM environment not found: {OPENFOAM_BASHRC}"
                 )
+            self._clean_previous_outputs(case_dir)
 
             job = SolverJob(
                 job_id=uuid4().hex,
                 project_id=project_id,
                 status=JobStatus.QUEUED,
                 started_at=datetime.now(timezone.utc),
-                target_end_time=target_end_time,
             )
             self._jobs[job.job_id] = job
             self._emit(job, "status", {"status": JobStatus.QUEUED.value})
             job.task = asyncio.create_task(
-                self._execute(job, case_dir, has_mesh, solver_name)
+                self._execute(
+                    job,
+                    case_dir,
+                    has_mesh,
+                    solver_name,
+                    target_end_time,
+                )
             )
             return job
 
@@ -198,16 +194,8 @@ class SolverRunner:
         cursor = max(last_event_id, 0)
         while True:
             job.changed.clear()
-            if job.events and cursor < job.events[0].event_id - 1:
-                cursor = job.events[0].event_id - 1
-                yield self._sse(
-                    cursor,
-                    "reset",
-                    {"message": "Earlier log events expired; streaming from the oldest retained event."},
-                )
-
-            pending = [event for event in job.events if event.event_id > cursor]
-            for event in pending:
+            while cursor < len(job.events):
+                event = job.events[cursor]
                 cursor = event.event_id
                 yield self._sse(event.event_id, event.kind, event.data)
 
@@ -225,6 +213,7 @@ class SolverRunner:
         case_dir: Path,
         has_mesh: bool,
         solver_name: Literal["incompressibleFluid", "fluid"],
+        target_end_time: float,
     ) -> None:
         script = r"""
 source "$1" || { printf '[openflow] Failed to source OpenFOAM environment: %s\n' "$1" >&2; exit 1; }
@@ -249,13 +238,18 @@ if [ "$4" = "1" ]; then
     run_step surfaceFeatures || exit $?
     run_step snappyHexMesh || exit $?
 fi
-run_step decomposePar -force || exit $?
-run_step mpirun --use-hwthread-cpus --oversubscribe -np "$3" foamRun -solver "$5" -parallel || exit $?
-run_step reconstructPar || exit $?
+if [ "$3" -gt 1 ]; then
+    run_step decomposePar -force || exit $?
+    run_step mpirun --use-hwthread-cpus --oversubscribe -np "$3" foamRun -solver "$5" -parallel || exit $?
+    run_step reconstructPar || exit $?
+else
+    run_step foamRun -solver "$5" || exit $?
+fi
 """
         self._set_status(job, JobStatus.RUNNING)
         environment = os.environ.copy()
         environment["HWLOC_COMPONENTS"] = "-gl"
+        parser = SolverLogParser()
 
         try:
             job.process = await asyncio.create_subprocess_exec(
@@ -274,7 +268,6 @@ run_step reconstructPar || exit $?
                 limit=1024 * 1024,
             )
             assert job.process.stdout is not None
-            parser = OpenFOAMLogParser(job.target_end_time)
             while line := await job.process.stdout.readline():
                 decoded_line = line.decode("utf-8", errors="replace").rstrip()
                 self._emit(
@@ -282,12 +275,13 @@ run_step reconstructPar || exit $?
                     "log",
                     {"line": decoded_line},
                 )
-                for metrics in parser.parse_line(decoded_line):
-                    self._emit(job, "metrics", metrics.model_dump(by_alias=True))
+                metrics = parser.feed(decoded_line)
+                if metrics is not None:
+                    self._emit_metrics(job, metrics, target_end_time)
             job.return_code = await job.process.wait()
-            final_metrics = parser.flush()
-            if final_metrics is not None:
-                self._emit(job, "metrics", final_metrics.model_dump(by_alias=True))
+            metrics = parser.flush()
+            if metrics is not None:
+                self._emit_metrics(job, metrics, target_end_time)
             if job.return_code == 0:
                 self._set_status(job, JobStatus.COMPLETED)
             else:
@@ -334,6 +328,43 @@ run_step reconstructPar || exit $?
         job.events.append(SolverEvent(job.next_event_id, kind, data))
         job.next_event_id += 1
         job.changed.set()
+
+    def _emit_metrics(
+        self,
+        job: SolverJob,
+        metrics: dict[str, object],
+        target_end_time: float,
+    ) -> None:
+        current_time = metrics.get("time")
+        if not isinstance(current_time, (int, float)):
+            return
+        elapsed = max(0.0, monotonic() - job.started_monotonic)
+        progress = (
+            min(100.0, max(0.0, current_time / target_end_time * 100))
+            if target_end_time > 0
+            else 0.0
+        )
+        eta = (
+            elapsed * max(0.0, target_end_time - current_time) / current_time
+            if current_time > 0
+            else None
+        )
+        metrics["progressPercent"] = progress
+        metrics["etaSeconds"] = eta
+        self._emit(job, "metrics", metrics)
+
+    @staticmethod
+    def _clean_previous_outputs(case_dir: Path) -> None:
+        resolved_case_dir = case_dir.resolve()
+        if case_dir.is_symlink() or not resolved_case_dir.is_dir():
+            raise FileNotFoundError(f"Case directory not found: {case_dir}")
+        for child in resolved_case_dir.iterdir():
+            if child.is_symlink() or not child.is_dir() or child.name == "0":
+                continue
+            if NUMERIC_DIRECTORY_PATTERN.fullmatch(child.name) or child.name.startswith(
+                "processor"
+            ):
+                shutil.rmtree(child)
 
     @staticmethod
     def _sse(event_id: int, kind: EventKind, data: dict[str, object]) -> str:

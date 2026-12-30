@@ -35,12 +35,14 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             self.assertEqual(initial_config["kinematicViscosity"], 1.5e-5)
             self.assertEqual(initial_config["flowRegime"], "incompressible")
             self.assertEqual(initial_config["temperatureK"], 300.0)
-            self.assertEqual(initial_config["endTime"], 1000)
+            self.assertEqual(initial_config["iterations"], 100)
+            self.assertEqual(initial_config["endTime"], 100)
             self.assertEqual(initial_config["timeMode"], "steady")
+            self.assertEqual(initial_config["flowRegime"], "incompressible")
             self.assertEqual(initial_config["transientEndTime"], 1.0)
-            self.assertEqual(initial_config["timeStep"], 0.001)
-            self.assertEqual(initial_config["maxCourant"], 1.0)
-            self.assertEqual(initial_config["writeIntervalSeconds"], 0.05)
+            self.assertEqual(initial_config["deltaT"], 0.001)
+            self.assertEqual(initial_config["maxCourant"], 0.8)
+            self.assertEqual(initial_config["writeIntervalSeconds"], 0.1)
             self.assertEqual(initial_config["domainCenter"], {"x": 0, "y": 0, "z": 0})
             self.assertEqual(initial_config["meshResolutionPreset"], "medium")
             self.assertEqual(initial_config["baseCellSize"], 0.1)
@@ -66,6 +68,12 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
                         "flowRegime": "compressible",
                         "temperatureK": 325,
                         "endTime": 2500,
+                        "timeMode": "transient",
+                        "deltaT": 0.002,
+                        "maxCourant": 0.6,
+                        "transientEndTime": 2.5,
+                        "writeIntervalSeconds": 0.05,
+                        "writeInterval": 25,
                         "boundaryConditions": {
                             "minX": {
                                 "type": "pressure_inlet",
@@ -83,6 +91,12 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             self.assertEqual(updated.flow_regime.value, "compressible")
             self.assertEqual(updated.temperature_k, 325)
             self.assertEqual(updated.end_time, 2500)
+            self.assertEqual(updated.iterations, 2500)
+            self.assertEqual(updated.time_mode.value, "transient")
+            self.assertEqual(updated.delta_t, 0.002)
+            self.assertEqual(updated.max_courant, 0.6)
+            self.assertEqual(updated.transient_end_time, 2.5)
+            self.assertEqual(updated.write_interval_seconds, 0.05)
             self.assertEqual(
                 updated.boundary_conditions[DomainFace.MIN_X].type,
                 BoundaryConditionType.PRESSURE_INLET,
@@ -90,6 +104,9 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             self.assertEqual(saved_config["kinematicViscosity"], 1e-6)
             self.assertNotIn("fluidPreset", saved_config)
             self.assertEqual(saved_config["endTime"], 2500)
+            self.assertEqual(saved_config["iterations"], 2500)
+            self.assertEqual(saved_config["timeMode"], "transient")
+            self.assertEqual(saved_config["writeInterval"], 25)
             self.assertEqual(
                 saved_config["boundaryConditions"]["minX"]["pressure"],
                 105000,
@@ -98,6 +115,33 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
                 (case_dir / "constant" / "thermophysicalProperties").is_file()
             )
             self.assertIn("temperature", (case_dir / "0" / "T").read_text())
+
+    def test_switching_back_to_incompressible_removes_compressible_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manager = ProjectManager(Path(temporary_directory))
+            project = manager.create_project(
+                ProjectCreateRequest(name="regime-switch-case")
+            )
+            case_dir = Path(project.path)
+            manager.update_project(
+                project.id,
+                ProjectUpdateRequest(flowRegime="compressible"),
+            )
+            self.assertTrue((case_dir / "system" / "fvConstraints").is_file())
+            self.assertTrue((case_dir / "constant" / "fvConstraints").is_file())
+            self.assertTrue((case_dir / "0" / "T").is_file())
+            self.assertTrue((case_dir / "0" / "alphat").is_file())
+
+            manager.update_project(
+                project.id,
+                ProjectUpdateRequest(flowRegime="incompressible"),
+            )
+
+        self.assertFalse((case_dir / "system" / "fvConstraints").exists())
+        self.assertFalse((case_dir / "constant" / "fvConstraints").exists())
+        self.assertFalse((case_dir / "0" / "T").exists())
+        self.assertFalse((case_dir / "0" / "alphat").exists())
+        self.assertFalse((case_dir / "constant" / "thermophysicalProperties").exists())
 
     def test_legacy_case_config_migrates_old_boundary_strings(self) -> None:
         config = ProjectConfig.model_validate(
@@ -129,7 +173,7 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             BoundaryConditionType.SYMMETRY,
         )
         self.assertEqual(config.kinematic_viscosity, 1e-6)
-        self.assertEqual(config.end_time, 1000)
+        self.assertEqual(config.end_time, 100)
         self.assertEqual(config.mesh_resolution_preset.value, "custom")
         self.assertEqual(config.base_cell_size, 0.1)
         self.assertEqual((config.cells_x, config.cells_y, config.cells_z), (20, 20, 20))
@@ -158,6 +202,24 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             config.domain_max.model_dump(),
             {"x": 8, "y": 5, "z": 14},
         )
+
+    def test_legacy_end_time_migrates_to_iterations(self) -> None:
+        config = ProjectConfig.model_validate(
+            {
+                "id": "legacy-time",
+                "name": "Legacy time",
+                "createdAt": "2026-12-28T00:00:00Z",
+                "updatedAt": "2026-12-28T00:00:00Z",
+                "domainMin": {"x": -1, "y": -1, "z": -1},
+                "domainMax": {"x": 1, "y": 1, "z": 1},
+                "endTime": 750,
+            }
+        )
+
+        self.assertEqual(config.iterations, 750)
+        self.assertEqual(config.write_interval, 75)
+        self.assertEqual(config.time_mode.value, "steady")
+        self.assertEqual(config.flow_regime.value, "incompressible")
 
     def test_resolution_preset_recalculates_when_domain_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -298,39 +360,6 @@ class ProjectPhysicsConfigTests(unittest.TestCase):
             baked_path.write_bytes(b"stale transformed data")
             manager.prepare_case(project.id)
             self.assertEqual(baked_path.read_bytes(), baked_bytes)
-
-    def test_transient_settings_persist_and_regenerate_dictionaries(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            manager = ProjectManager(Path(temporary_directory))
-            project = manager.create_project(
-                ProjectCreateRequest(name="transient-case")
-            )
-            updated = manager.update_project(
-                project.id,
-                ProjectUpdateRequest.model_validate(
-                    {
-                        "timeMode": "transient",
-                        "transientEndTime": 3.5,
-                        "timeStep": 0.005,
-                        "maxCourant": 0.8,
-                        "writeIntervalSeconds": 0.1,
-                    }
-                ),
-            )
-            case_dir = Path(project.path)
-            saved = json.loads(
-                (case_dir / "case_config.json").read_text(encoding="utf-8")
-            )
-            control_dict = (case_dir / "system" / "controlDict").read_text()
-
-        self.assertEqual(updated.time_mode.value, "transient")
-        self.assertEqual(updated.transient_end_time, 3.5)
-        self.assertEqual(updated.time_step, 0.005)
-        self.assertEqual(updated.max_courant, 0.8)
-        self.assertEqual(updated.write_interval_seconds, 0.1)
-        self.assertEqual(saved["timeMode"], "transient")
-        self.assertEqual(saved["transientEndTime"], 3.5)
-        self.assertIn("endTime         3.5;", control_dict)
 
 
 if __name__ == "__main__":

@@ -1,194 +1,287 @@
-import { useMemo, useState } from 'react';
-import type { ResidualSample } from '../types';
+import { useMemo, useState, type MouseEvent } from 'react';
 
-const SERIES = [
-  { key: 'Ux', label: 'Ux', color: '#22d3ee' },
-  { key: 'Uy', label: 'Uy', color: '#38bdf8' },
-  { key: 'Uz', label: 'Uz', color: '#818cf8' },
-  { key: 'p', label: 'p', color: '#fbbf24' },
-  { key: 'k', label: 'k', color: '#4ade80' },
-  { key: 'omega', label: 'omega', color: '#fb7185' },
-] as const;
+export interface ResidualPoint {
+  time: number;
+  residuals: Record<string, number>;
+}
 
-const CHART = { left: 42, right: 12, top: 12, bottom: 26, width: 620, height: 190 };
-const Y_TICKS = [1, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6];
+const SERIES_COLORS: Record<string, string> = {
+  Ux: '#38bdf8',
+  Uy: '#a78bfa',
+  Uz: '#34d399',
+  p: '#fbbf24',
+  p_rgh: '#fbbf24',
+  k: '#fb7185',
+  omega: '#2dd4bf',
+  e: '#c084fc',
+  h: '#c084fc',
+};
+
+const DEFAULT_SERIES = ['Ux', 'Uy', 'Uz', 'p', 'k', 'omega', 'e', 'h'];
+const WIDTH = 760;
+const HEIGHT = 278;
+const PLOT = { left: 56, right: 744, top: 16, bottom: 232 };
+const MIN_RESIDUAL = 1e-6;
+
+function downsampleEvenly(points: ResidualPoint[]): ResidualPoint[] {
+  if (points.length <= 2_000) return points;
+  const firstTime = points[0].time;
+  const lastTime = points[points.length - 1].time;
+  if (lastTime <= firstTime) return [points[0], points[points.length - 1]];
+
+  const sampled: ResidualPoint[] = [];
+  let index = 0;
+  for (let sample = 0; sample < 2_000; sample += 1) {
+    const targetTime =
+      firstTime + ((lastTime - firstTime) * sample) / 1_999;
+    while (
+      index < points.length - 1 &&
+      Math.abs(points[index + 1].time - targetTime) <=
+        Math.abs(points[index].time - targetTime)
+    ) {
+      index += 1;
+    }
+    if (sampled[sampled.length - 1] !== points[index]) {
+      sampled.push(points[index]);
+    }
+  }
+  return sampled;
+}
 
 export function ResidualChart({
-  samples,
-  timeLabel,
-  targetTime,
+  points,
+  xAxisLabel,
 }: {
-  samples: ResidualSample[];
-  timeLabel: string;
-  targetTime: number;
+  points: ResidualPoint[];
+  xAxisLabel: string;
 }) {
-  const [enabled, setEnabled] = useState<Record<string, boolean>>(
-    Object.fromEntries(SERIES.map(({ key }) => [key, true])),
+  const [visibleSeries, setVisibleSeries] = useState<Set<string>>(
+    () => new Set(DEFAULT_SERIES),
   );
-  const [hovered, setHovered] = useState<{
-    label: string;
-    time: number;
-    value: number;
-  } | null>(null);
-  const plotWidth = CHART.width - CHART.left - CHART.right;
-  const plotHeight = CHART.height - CHART.top - CHART.bottom;
-  const maxTime = Math.max(
-    1,
-    targetTime,
-    ...samples.map((sample) => sample.time),
-  );
-
-  const polylines = useMemo(
+  const [hoveredPoint, setHoveredPoint] = useState<ResidualPoint | null>(null);
+  const plottedPoints = useMemo(() => downsampleEvenly(points), [points]);
+  const series = useMemo(
     () =>
-      SERIES.map((series) => ({
-        ...series,
-        points: samples
-          .map((sample) => {
-            const value = sample.residuals[series.key];
-            if (value === undefined || !Number.isFinite(value)) return null;
-            const x =
-              CHART.left + (Math.max(0, sample.time) / maxTime) * plotWidth;
-            const logValue = Math.log10(Math.max(value, 1e-6));
-            const y = CHART.top + ((0 - logValue) / 6) * plotHeight;
-            return { x, y, value, time: sample.time };
-          })
-          .filter((point): point is NonNullable<typeof point> => point !== null),
-      })),
-    [maxTime, plotHeight, plotWidth, samples],
+      DEFAULT_SERIES.filter((name) =>
+        points.some((point) => point.residuals[name] !== undefined),
+      ),
+    [points],
   );
+  const maxTime = Math.max(points[points.length - 1]?.time ?? 0, 1e-12);
+
+  function pointX(time: number): number {
+    return PLOT.left + (Math.max(0, time) / maxTime) * (PLOT.right - PLOT.left);
+  }
+
+  function pointY(value: number): number {
+    const clamped = Math.min(1, Math.max(MIN_RESIDUAL, value));
+    const fraction = -Math.log10(clamped) / 6;
+    return PLOT.top + fraction * (PLOT.bottom - PLOT.top);
+  }
+
+  function toggleSeries(name: string) {
+    setVisibleSeries((current) => {
+      const next = new Set(current);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  }
+
+  function updateHover(event: MouseEvent<SVGSVGElement>) {
+    if (!points.length) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const svgX = ((event.clientX - bounds.left) / bounds.width) * WIDTH;
+    const time = Math.max(
+      0,
+      Math.min(maxTime, ((svgX - PLOT.left) / (PLOT.right - PLOT.left)) * maxTime),
+    );
+    let nearest = points[0];
+    for (const point of points) {
+      if (Math.abs(point.time - time) < Math.abs(nearest.time - time)) {
+        nearest = point;
+      }
+    }
+    setHoveredPoint(nearest);
+  }
 
   return (
-    <div className="rounded border border-[#252b32] bg-[#0c0f13] p-2.5">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <div className="text-[10px] font-medium text-slate-300">
-            Live residual convergence
-          </div>
-          <div className="mono text-[8px] text-slate-600">
-            log10 residual · {timeLabel}
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-1">
-          {SERIES.map((series) => (
-            <button
-              type="button"
-              key={series.key}
-              aria-pressed={enabled[series.key]}
-              onClick={() =>
-                setEnabled((current) => ({
-                  ...current,
-                  [series.key]: !current[series.key],
-                }))
-              }
-              className={`rounded border px-1.5 py-0.5 mono text-[8px] ${
-                enabled[series.key]
-                  ? 'border-[#343b45] bg-[#171b20]'
-                  : 'border-transparent bg-[#101419] text-slate-700'
-              }`}
-              style={{ color: enabled[series.key] ? series.color : undefined }}
-            >
-              {series.label}
-            </button>
-          ))}
-        </div>
+    <div className="rounded border border-[#292f37] bg-[#11161b] p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+          Live residual convergence
+        </h3>
+        <span className="mono text-[9px] text-slate-600">
+          {points.length.toLocaleString()} samples
+        </span>
       </div>
-      <div className="mono mb-1 min-h-3 text-[8px] text-slate-500">
-        {hovered
-          ? `${hovered.label} · time ${hovered.time.toPrecision(4)} · residual ${hovered.value.toExponential(3)}`
-          : samples.length
-            ? 'Hover a plotted point for its residual'
-            : 'Waiting for solver residuals'}
+      <div className="mt-2 flex flex-wrap gap-1">
+        {series.map((name) => (
+          <button
+            type="button"
+            key={name}
+            aria-pressed={visibleSeries.has(name)}
+            onClick={() => toggleSeries(name)}
+            className={`flex h-6 items-center gap-1.5 rounded border px-1.5 mono text-[9px] ${
+              visibleSeries.has(name)
+                ? 'border-[#39424d] bg-[#171d24] text-slate-300'
+                : 'border-[#252b32] bg-[#0d1014] text-slate-600'
+            }`}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{
+                backgroundColor: visibleSeries.has(name)
+                  ? SERIES_COLORS[name]
+                  : '#475569',
+              }}
+            />
+            {name}
+          </button>
+        ))}
       </div>
-      <svg
-        viewBox={`0 0 ${CHART.width} ${CHART.height}`}
-        role="img"
-        aria-label="Live solver residual convergence chart"
-        className="block h-36 w-full"
-        onMouseLeave={() => setHovered(null)}
-      >
-        {Y_TICKS.map((tick, index) => {
-          const y = CHART.top + (index / 6) * plotHeight;
-          return (
-            <g key={tick}>
-              <line
-                x1={CHART.left}
-                x2={CHART.width - CHART.right}
-                y1={y}
-                y2={y}
-                stroke="#27303a"
-                strokeDasharray={index === 0 || index === 6 ? undefined : '2 4'}
-              />
-              <text
-                x={CHART.left - 6}
-                y={y + 3}
-                textAnchor="end"
-                fill="#64748b"
-                fontSize="8"
-              >
-                {tick === 1 ? '1e0' : `1e-${index}`}
-              </text>
-            </g>
-          );
-        })}
-        <line
-          x1={CHART.left}
-          x2={CHART.width - CHART.right}
-          y1={CHART.height - CHART.bottom}
-          y2={CHART.height - CHART.bottom}
-          stroke="#475569"
-        />
-        <text
-          x={CHART.left}
-          y={CHART.height - 7}
-          fill="#64748b"
-          fontSize="8"
+      <div className="relative mt-2">
+        <svg
+          viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
+          role="img"
+          aria-label="Logarithmic solver residuals over simulation time"
+          className="block h-auto w-full"
+          onMouseMove={updateHover}
+          onMouseLeave={() => setHoveredPoint(null)}
         >
-          0
-        </text>
-        <text
-          x={CHART.width - CHART.right}
-          y={CHART.height - 7}
-          textAnchor="end"
-          fill="#64748b"
-          fontSize="8"
-        >
-          {maxTime.toPrecision(3)}
-        </text>
-        {polylines.map(
-          (series) =>
-            enabled[series.key] &&
-            series.points.length > 0 && (
-              <g key={series.key}>
+          {[0, 1, 2, 3, 4, 5, 6].map((exponent) => {
+            const y = PLOT.top + (exponent / 6) * (PLOT.bottom - PLOT.top);
+            return (
+              <g key={exponent}>
+                <line
+                  x1={PLOT.left}
+                  x2={PLOT.right}
+                  y1={y}
+                  y2={y}
+                  stroke="#28303a"
+                  strokeWidth="1"
+                />
+                <text
+                  x={PLOT.left - 8}
+                  y={y + 3}
+                  textAnchor="end"
+                  fill="#64748b"
+                  fontSize="9"
+                  fontFamily="monospace"
+                >
+                  {exponent === 0 ? '1e0' : `1e-${exponent}`}
+                </text>
+              </g>
+            );
+          })}
+          <line
+            x1={PLOT.left}
+            x2={PLOT.left}
+            y1={PLOT.top}
+            y2={PLOT.bottom}
+            stroke="#475569"
+          />
+          <line
+            x1={PLOT.left}
+            x2={PLOT.right}
+            y1={PLOT.bottom}
+            y2={PLOT.bottom}
+            stroke="#475569"
+          />
+          <text
+            x={PLOT.left}
+            y={HEIGHT - 14}
+            fill="#64748b"
+            fontSize="9"
+            fontFamily="monospace"
+          >
+            0
+          </text>
+          <text
+            x={PLOT.right}
+            y={HEIGHT - 14}
+            textAnchor="end"
+            fill="#64748b"
+            fontSize="9"
+            fontFamily="monospace"
+          >
+            {maxTime.toPrecision(4)}
+          </text>
+          <text
+            x={(PLOT.left + PLOT.right) / 2}
+            y={HEIGHT - 2}
+            textAnchor="middle"
+            fill="#64748b"
+            fontSize="9"
+            fontFamily="monospace"
+          >
+            {xAxisLabel}
+          </text>
+          {series
+            .filter((name) => visibleSeries.has(name))
+            .map((name) => {
+              const pointsForSeries = plottedPoints
+                .filter((point) => point.residuals[name] !== undefined)
+                .map(
+                  (point) =>
+                    `${pointX(point.time).toFixed(2)},${pointY(point.residuals[name]).toFixed(2)}`,
+                )
+                .join(' ');
+              return pointsForSeries ? (
                 <polyline
-                  points={series.points.map(({ x, y }) => `${x},${y}`).join(' ')}
+                  key={name}
+                  points={pointsForSeries}
                   fill="none"
-                  stroke={series.color}
-                  strokeWidth="1.5"
+                  stroke={SERIES_COLORS[name]}
+                  strokeWidth="1.6"
                   strokeLinejoin="round"
                   strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
+                  opacity="0.9"
                 />
-                {series.points.map((point, index) => (
-                  <circle
-                    key={`${point.time}-${index}`}
-                    cx={point.x}
-                    cy={point.y}
-                    r="3"
-                    fill={series.color}
-                    stroke="#0c0f13"
-                    strokeWidth="1"
-                    onMouseEnter={() =>
-                      setHovered({
-                        label: series.label,
-                        time: point.time,
-                        value: point.value,
-                      })
-                    }
-                  />
+              ) : null;
+            })}
+          {hoveredPoint && (
+            <line
+              x1={pointX(hoveredPoint.time)}
+              x2={pointX(hoveredPoint.time)}
+              y1={PLOT.top}
+              y2={PLOT.bottom}
+              stroke="#94a3b8"
+              strokeDasharray="3 4"
+              opacity="0.5"
+            />
+          )}
+        </svg>
+        {hoveredPoint && (
+          <div className="pointer-events-none absolute right-2 top-2 rounded border border-[#39424d] bg-[#0b0e12]/95 px-2 py-1.5">
+            <div className="mono text-[9px] text-slate-400">
+              t = {hoveredPoint.time.toPrecision(5)}
+            </div>
+            <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5">
+              {series
+                .filter(
+                  (name) =>
+                    visibleSeries.has(name) &&
+                    hoveredPoint.residuals[name] !== undefined,
+                )
+                .map((name) => (
+                  <span key={name} className="mono text-[9px]">
+                    <span style={{ color: SERIES_COLORS[name] }}>{name}</span>{' '}
+                    <span className="text-slate-300">
+                      {hoveredPoint.residuals[name].toExponential(2)}
+                    </span>
+                  </span>
                 ))}
-              </g>
-            ),
+            </div>
+          </div>
         )}
-      </svg>
+      </div>
+      {!points.length && (
+        <div className="mono -mt-2 pb-2 text-center text-[9px] text-slate-600">
+          Waiting for solver residuals
+        </div>
+      )}
     </div>
   );
 }

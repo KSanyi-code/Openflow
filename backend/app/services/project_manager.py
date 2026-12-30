@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import shutil
 import tempfile
@@ -145,7 +146,9 @@ class ProjectManager:
                 delete=False,
             ) as temporary:
                 temporary_path = Path(temporary.name)
-                temporary.write(config.model_dump_json(by_alias=True, indent=2))
+                serialized = config.model_dump(by_alias=True, mode="json")
+                serialized["endTime"] = config.iterations
+                temporary.write(json.dumps(serialized, indent=2))
                 temporary.flush()
                 os.fsync(temporary.fileno())
             os.replace(temporary_path, config_path)
@@ -172,12 +175,14 @@ class ProjectManager:
             kinematicViscosity=config.kinematic_viscosity,
             flowRegime=config.flow_regime,
             temperatureK=config.temperature_k,
-            endTime=config.end_time,
+            iterations=config.iterations,
+            writeInterval=config.write_interval,
             timeMode=config.time_mode,
             transientEndTime=config.transient_end_time,
-            timeStep=config.time_step,
+            deltaT=config.delta_t,
             maxCourant=config.max_courant,
             writeIntervalSeconds=config.write_interval_seconds,
+            endTime=config.iterations,
             meshUrl=mesh_url,
             domain=config.domain_dimensions,
             domainMin=config.domain_min,
@@ -327,14 +332,16 @@ class ProjectManager:
                 values["flow_regime"] = request.flow_regime
             if request.temperature_k is not None:
                 values["temperature_k"] = request.temperature_k
-            if request.end_time is not None:
-                values["end_time"] = request.end_time
+            if request.iterations is not None:
+                values["iterations"] = request.iterations
+            if request.write_interval is not None:
+                values["write_interval"] = request.write_interval
             if request.time_mode is not None:
                 values["time_mode"] = request.time_mode
             if request.transient_end_time is not None:
                 values["transient_end_time"] = request.transient_end_time
-            if request.time_step is not None:
-                values["time_step"] = request.time_step
+            if request.delta_t is not None:
+                values["delta_t"] = request.delta_t
             if request.max_courant is not None:
                 values["max_courant"] = request.max_courant
             if request.write_interval_seconds is not None:

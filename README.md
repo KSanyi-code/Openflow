@@ -12,7 +12,7 @@ with a Three.js viewport and live solver logs.
 
 - `frontend/`: Vite, React, TypeScript, Tailwind CSS, and React Three Fiber.
 - `backend/`: FastAPI API, case persistence, OpenFOAM 14 dictionary generation,
-  and background solver jobs with Server-Sent Event logs.
+  and background solver jobs with Server-Sent Event logs and residual metrics.
 - `docs/`: Ubuntu/Kubuntu setup, Blender STL export, and a complete simulation
   walkthrough.
 
@@ -55,8 +55,11 @@ absolute API prefix when not using the Vite proxy; override the proxy target
 with `VITE_API_PROXY_TARGET`.
 
 The backend API documentation is available at `http://127.0.0.1:8000/docs`.
-Simulation runs execute as background jobs and stream logs and status over
-Server-Sent Events. The system status endpoint is `GET /api/system/status`.
+Simulation runs execute as background jobs and stream logs, status, and
+per-step residual metrics over Server-Sent Events. The Simulation panel supports
+steady-state and transient time modes for incompressible and compressible flow,
+with a live logarithmic residual chart. The system status endpoint is
+`GET /api/system/status`.
 
 ## Production build and tests
 
@@ -90,12 +93,14 @@ Project objects have the shape:
   "kinematicViscosity": 0.000015,
   "flowRegime": "incompressible",
   "temperatureK": 300,
-  "endTime": 1000,
+  "iterations": 100,
+  "endTime": 100,
+  "writeInterval": 10,
   "timeMode": "steady",
   "transientEndTime": 1.0,
-  "timeStep": 0.002,
-  "maxCourant": 1.0,
-  "writeIntervalSeconds": 0.05,
+  "deltaT": 0.001,
+  "maxCourant": 0.8,
+  "writeIntervalSeconds": 0.1,
   "meshResolutionPreset": "medium",
   "baseCellSize": 0.1,
   "cellsX": 120,
@@ -138,7 +143,7 @@ Project objects have the shape:
 - `DELETE /api/projects/:id` deletes the project and returns a successful response.
 - `POST /api/projects/:id/geometry` accepts multipart field `file` containing an STL.
 - `POST /api/projects/:id/run` starts a solver job; `GET /api/jobs/:jobId/events`
-  streams its logs and status as Server-Sent Events.
+  streams `log`, `status`, and structured `metrics` events as Server-Sent Events.
 - `POST /api/projects/:id/open-paraview` creates `case.foam` and launches
   ParaView detached.
 
@@ -146,10 +151,10 @@ Project `status` is one of `ready`, `running`, `completed`, or `error`.
 `kinematicViscosity` is configured directly in m²/s for incompressible runs.
 `flowRegime` is `incompressible` or `compressible`; compressible cases use the
 configured `temperatureK` for their inlet temperature. `timeMode` is `steady`
-or `transient`. Steady cases use `endTime` as the iteration count and write
-results at roughly ten intervals. Transient cases use `transientEndTime`,
-`timeStep`, `maxCourant`, and `writeIntervalSeconds` for physical-time controls
-and output frames.
+or `transient`. Steady cases use `iterations` and `writeInterval`; transient
+cases use `transientEndTime`, `deltaT`, `maxCourant`, and
+`writeIntervalSeconds`. The legacy `endTime` response field remains an alias
+for `iterations` so existing clients and saved projects remain compatible.
 Mesh presets use base cell sizes of 0.2, 0.1, 0.05, and 0.025 m for coarse,
 medium, fine, and ultra respectively. Cell counts are rounded from domain
 length divided by base cell size (with at least one cell per axis); custom

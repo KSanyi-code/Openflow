@@ -73,10 +73,11 @@ export const projectsApi = {
       kinematicViscosity: number;
       flowRegime: FlowRegime;
       temperatureK: number;
-      endTime: number;
+      iterations: number;
+      writeInterval: number;
       timeMode: TimeMode;
       transientEndTime: number;
-      timeStep: number;
+      deltaT: number;
       maxCourant: number;
       writeIntervalSeconds: number;
       meshResolutionPreset: MeshResolutionPreset;
