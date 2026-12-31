@@ -56,19 +56,7 @@ frontend in the default browser, and stops both services on `Ctrl+C`.
 `install.sh` installs application dependencies; it does not install the
 system-level OpenFOAM or ParaView packages.
 
-## Requirements## Screenshots
-
-### 3D CAD Workbench & Solver Telemetry
-![OpenFlow 3D CAD Workbench](docs/Images/workspace.png)
-
-### ParaView Post-Processing (`StreamTracer` & Surface Patch)
-![ParaView Velocity Streamlines](docs/Images/paraview.png)
-
-### Case Setup Workflow
-
-| 1. Model Import & Transform | 2. Wind Tunnel & Mesh | 3. Boundary Conditions |
-| :---: | :---: | :---: |
-| ![Model Upload](docs/Images/model-upload.png) | ![Boundaries & Mesh](docs/Images/bounds.png) | ![Boundary Conditions](docs/Images/boundary-conditions.png) |
+## Requirements
 
 - Node.js 20.19+ or 22.12+ and npm.
 - Python 3.12+ and `venv`.
