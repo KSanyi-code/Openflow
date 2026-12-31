@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import struct
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -67,6 +68,50 @@ class SolverRunnerTests(unittest.IsolatedAsyncioTestCase):
                 await job.task
 
             self.assertEqual(job.status, JobStatus.COMPLETED)
+
+    def test_parses_latest_aero_coefficients_and_newton_forces(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            case_dir = Path(temporary_directory)
+            post_processing = case_dir / "postProcessing" / "forceCoeffs1" / "10"
+            post_processing.mkdir(parents=True)
+            (post_processing / "coefficient.dat").write_text(
+                "# Time CmPitch Cd Cl Cs\n"
+                "1 0.1 0.8 -0.25 0.12\n"
+                "2 0.2 0.9 -0.30 0.15\n",
+                encoding="utf-8",
+            )
+            tri_surface = case_dir / "constant" / "triSurface"
+            tri_surface.mkdir(parents=True)
+            mesh_path = tri_surface / "body.stl"
+            mesh_path.write_bytes(
+                b"\0" * 80
+                + struct.pack("<I", 1)
+                + struct.pack(
+                    "<12fH",
+                    0, 0, 1,
+                    -1, -1, 0,
+                    1, -1, 0,
+                    0, 1, 0,
+                    0,
+                )
+            )
+
+            runner = SolverRunner(lambda _project_id, _status: None)
+            aero = runner._read_latest_aero_forces(
+                case_dir,
+                inlet_velocity=20,
+                reference_area_override=2.0,
+                reference_length_override=1.0,
+            )
+
+        self.assertIsNotNone(aero)
+        assert aero is not None
+        self.assertAlmostEqual(aero.cd, 0.9)
+        self.assertAlmostEqual(aero.cl, -0.30)
+        self.assertAlmostEqual(aero.cs, 0.15)
+        expected = 0.5 * 1.225 * 20**2 * 2.0
+        self.assertAlmostEqual(aero.drag_n, expected * 0.9)
+        self.assertAlmostEqual(aero.lift_n, expected * -0.30)
 
     def test_log_parser_collects_time_courant_and_initial_residuals_per_step(self) -> None:
         parser = SolverLogParser()

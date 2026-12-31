@@ -16,6 +16,7 @@ from urllib.parse import quote
 from pydantic import ValidationError
 
 from ..schemas import (
+    AeroForces,
     Point3D,
     ProjectConfig,
     ProjectCreateRequest,
@@ -175,6 +176,9 @@ class ProjectManager:
             kinematicViscosity=config.kinematic_viscosity,
             flowRegime=config.flow_regime,
             temperatureK=config.temperature_k,
+            referenceArea=config.reference_area,
+            referenceLength=config.reference_length,
+            aeroForces=config.aero_forces,
             iterations=config.iterations,
             writeInterval=config.write_interval,
             timeMode=config.time_mode,
@@ -332,6 +336,10 @@ class ProjectManager:
                 values["flow_regime"] = request.flow_regime
             if request.temperature_k is not None:
                 values["temperature_k"] = request.temperature_k
+            if "reference_area" in provided:
+                values["reference_area"] = request.reference_area
+            if "reference_length" in provided:
+                values["reference_length"] = request.reference_length
             if request.iterations is not None:
                 values["iterations"] = request.iterations
             if request.write_interval is not None:
@@ -372,6 +380,22 @@ class ProjectManager:
                 update={"status": status, "updated_at": datetime.now(timezone.utc)}
             )
             self._save_config(case_dir, config)
+
+    def set_aero_forces(
+        self,
+        project_id: str,
+        aero_forces: AeroForces,
+    ) -> None:
+        with self._lock:
+            case_dir = self._case_dir(project_id)
+            config = self._load_config(case_dir)
+            updated = config.model_copy(
+                update={
+                    "aero_forces": aero_forces,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            )
+            self._save_config(case_dir, updated)
 
     def delete_project(self, project_id: str) -> None:
         with self._lock:

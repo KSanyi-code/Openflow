@@ -53,6 +53,17 @@ export type BoundaryConditionMap = Partial<
   Record<DomainFace, BoundaryCondition>
 >;
 
+export interface AeroForces {
+  cd: number;
+  cl: number;
+  cs: number;
+  dragN: number;
+  liftN: number;
+  sideN: number;
+  referenceArea: number;
+  referenceLength: number;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -62,6 +73,9 @@ export interface Project {
   kinematicViscosity: number;
   flowRegime: FlowRegime;
   temperatureK: number;
+  referenceArea?: number | null;
+  referenceLength?: number | null;
+  aeroForces?: AeroForces | null;
   iterations: number;
   endTime?: number;
   writeInterval: number;

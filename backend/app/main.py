@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .schemas import (
+    BoundaryConditionType,
     FlowRegime,
     GeometryUploadResponse,
     ProjectCreateRequest,
@@ -46,7 +47,10 @@ from .services.solver_runner import (
 )
 
 project_manager = ProjectManager()
-solver_runner = SolverRunner(project_manager.set_status)
+solver_runner = SolverRunner(
+    project_manager.set_status,
+    project_manager.set_aero_forces,
+)
 
 
 @asynccontextmanager
@@ -224,6 +228,14 @@ async def run_project(project_id: str) -> SolverJobCreatedResponse:
         else "fluid"
     )
     try:
+        inlet_velocity = max(
+            (
+                condition.velocity_magnitude
+                for condition in project.boundary_conditions.values()
+                if condition.type is BoundaryConditionType.VELOCITY_INLET
+            ),
+            default=0.0,
+        )
         job = solver_runner.create_job(
             project_id,
             case_dir,
@@ -232,6 +244,9 @@ async def run_project(project_id: str) -> SolverJobCreatedResponse:
             project.transient_end_time
             if project.time_mode is TimeMode.TRANSIENT
             else float(project.iterations),
+            inlet_velocity=inlet_velocity,
+            reference_area=project.reference_area,
+            reference_length=project.reference_length,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

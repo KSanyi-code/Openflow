@@ -50,6 +50,19 @@ class MeshResolutionPreset(str, Enum):
     CUSTOM = "custom"
 
 
+class AeroForces(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    cd: float = Field(allow_inf_nan=False)
+    cl: float = Field(allow_inf_nan=False)
+    cs: float = Field(allow_inf_nan=False)
+    drag_n: float = Field(alias="dragN", allow_inf_nan=False)
+    lift_n: float = Field(alias="liftN", allow_inf_nan=False)
+    side_n: float = Field(alias="sideN", allow_inf_nan=False)
+    reference_area: float = Field(alias="referenceArea", gt=0, allow_inf_nan=False)
+    reference_length: float = Field(alias="referenceLength", gt=0, allow_inf_nan=False)
+
+
 class JobStatus(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -155,7 +168,7 @@ class ProjectCreateRequest(BaseModel):
 
 
 class ProjectConfig(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     id: str
     name: str
@@ -205,6 +218,19 @@ class ProjectConfig(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
+    reference_area: float | None = Field(
+        default=None,
+        alias="referenceArea",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    reference_length: float | None = Field(
+        default=None,
+        alias="referenceLength",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    aero_forces: AeroForces | None = Field(default=None, alias="aeroForces")
     domain_min: Point3D = Field(alias="domainMin")
     domain_max: Point3D = Field(alias="domainMax")
     domain_center: Point3D = Field(
@@ -470,6 +496,18 @@ class ProjectUpdateRequest(BaseModel):
         gt=0,
         allow_inf_nan=False,
     )
+    reference_area: float | None = Field(
+        default=None,
+        alias="referenceArea",
+        gt=0,
+        allow_inf_nan=False,
+    )
+    reference_length: float | None = Field(
+        default=None,
+        alias="referenceLength",
+        gt=0,
+        allow_inf_nan=False,
+    )
     iterations: int | None = Field(default=None, ge=1, le=1_000_000_000)
     write_interval: int | None = Field(default=None, alias="writeInterval", ge=1)
     time_mode: TimeMode | None = Field(default=None, alias="timeMode")
@@ -575,6 +613,9 @@ class ProjectResponse(BaseModel):
     kinematic_viscosity: float = Field(alias="kinematicViscosity")
     flow_regime: FlowRegime = Field(alias="flowRegime")
     temperature_k: float = Field(alias="temperatureK")
+    reference_area: float | None = Field(default=None, alias="referenceArea")
+    reference_length: float | None = Field(default=None, alias="referenceLength")
+    aero_forces: AeroForces | None = Field(default=None, alias="aeroForces")
     iterations: int
     write_interval: int = Field(alias="writeInterval")
     time_mode: TimeMode = Field(alias="timeMode")

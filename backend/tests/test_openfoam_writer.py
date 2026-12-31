@@ -33,6 +33,8 @@ def make_config(
     cell_counts: tuple[int, int, int] | None = None,
     surface_refinement_level: int = 2,
     domain_center: Point3D | None = None,
+    reference_area: float | None = None,
+    reference_length: float | None = None,
 ) -> ProjectConfig:
     values: dict[str, object] = {}
     if domain_center is not None:
@@ -70,6 +72,8 @@ def make_config(
         meshResolutionPreset=mesh_resolution_preset,
         baseCellSize=base_cell_size,
         surfaceRefinementLevel=surface_refinement_level,
+        referenceArea=reference_area,
+        referenceLength=reference_length,
         boundaryConditions=boundary_conditions
         or {
             face: BoundaryCondition(
@@ -678,6 +682,48 @@ class OpenFoamWriterTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
             self.assertIn("level (4 4);", snappy_dict)
             self.assertIn("insidePoint (9.1 -2.1 2.9);", snappy_dict)
+
+    def test_force_coefficients_function_object_for_transformed_stl(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            case_dir = Path(temporary_directory)
+            tri_surface = case_dir / "constant" / "triSurface"
+            tri_surface.mkdir(parents=True)
+            mesh_path = tri_surface / "body.stl"
+            mesh_path.write_text(
+                "solid body\n"
+                "facet normal 0 0 1\n"
+                "outer loop\n"
+                "vertex -1 -1 0\n"
+                "vertex 1 -1 0\n"
+                "vertex 0 1 0\n"
+                "endloop\n"
+                "endfacet\n"
+                "endsolid body\n",
+                encoding="utf-8",
+            )
+
+            generate_case(
+                case_dir,
+                make_config(
+                    "body.stl",
+                    boundary_conditions={
+                        DomainFace.MIN_X: BoundaryCondition(
+                            type=BoundaryConditionType.VELOCITY_INLET,
+                            velocityMagnitude=40,
+                        ),
+                    },
+                    reference_area=3.5,
+                    reference_length=2.0,
+                ),
+            )
+            control = (case_dir / "system" / "controlDict").read_text()
+
+        self.assertIn("forceCoeffs1", control)
+        self.assertIn("patches         (stlSurface);", control)
+        self.assertIn("rho             rhoInf;", control)
+        self.assertIn("magUInf         40;", control)
+        self.assertIn("Aref            3.5;", control)
+        self.assertIn("lRef            2;", control)
 
     def test_mesh_quality_dictionary_is_removed_without_snappy(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

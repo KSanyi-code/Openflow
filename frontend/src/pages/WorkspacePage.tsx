@@ -53,6 +53,7 @@ import { ResidualChart, type ResidualPoint } from '../components/ResidualChart';
 import { StatusBadge } from '../components/StatusBadge';
 import { projectsApi, resolveApiUrl } from '../services/api';
 import {
+  type AeroForces,
   DOMAIN_FACES,
   type BoundaryCondition,
   type BoundaryConditionType,
@@ -279,11 +280,157 @@ function StlModel({
   );
 }
 
+function ForceArrow({
+  center,
+  direction,
+  coefficient,
+  forceNewton,
+  color,
+  label,
+  modelSize,
+}: {
+  center: Vector3;
+  direction: Vector3;
+  coefficient: number;
+  forceNewton: number;
+  color: string;
+  label: string;
+  modelSize: number;
+}) {
+  const magnitude = Math.abs(coefficient);
+  const normalized = Math.min(1, Math.log10(1 + magnitude * 10) / 2);
+  const length = Math.max(
+    modelSize * 0.35,
+    Math.min(modelSize * 1.8, modelSize * (0.55 + normalized * 0.65)),
+  );
+  const quaternion = useMemo(() => {
+    const yAxis = new Vector3(0, 1, 0);
+    return new Quaternion().setFromUnitVectors(yAxis, direction.clone().normalize());
+  }, [direction]);
+
+  return (
+    <group position={center} quaternion={quaternion}>
+      <mesh position={[0, length / 2, 0]} castShadow>
+        <cylinderGeometry args={[modelSize * 0.018, modelSize * 0.018, length, 12]} />
+        <meshStandardMaterial color={color} metalness={0.25} roughness={0.35} />
+      </mesh>
+      <mesh position={[0, length + modelSize * 0.09, 0]} castShadow>
+        <coneGeometry args={[modelSize * 0.07, modelSize * 0.18, 16]} />
+        <meshStandardMaterial color={color} metalness={0.25} roughness={0.35} />
+      </mesh>
+      <Html position={[0, length + modelSize * 0.18, 0]} center distanceFactor={12}>
+        <div className="whitespace-nowrap rounded border border-[#34414b] bg-[#0d1116]/95 px-2 py-1 text-[9px] leading-4 text-slate-200 shadow-xl">
+          <div className="font-medium" style={{ color }}>{label}</div>
+          <div className="mono text-slate-400">
+            {Math.abs(forceNewton).toFixed(2)} N
+          </div>
+        </div>
+      </Html>
+    </group>
+  );
+}
+
+function AeroForceArrows({
+  url,
+  aeroForces,
+  modelTransform,
+  domain,
+}: {
+  url: string;
+  aeroForces: AeroForces;
+  modelTransform: ModelTransform;
+  domain: DomainDimensions;
+}) {
+  const loadedGeometry = useLoader(STLLoader, url);
+  const geometryState = useMemo(() => {
+    const geometry = loadedGeometry.clone();
+    geometry.computeBoundingBox();
+    const bounds = geometry.boundingBox;
+    if (!bounds) {
+      geometry.dispose();
+      throw new Error('The STL file does not contain a valid mesh.');
+    }
+    const center = bounds.getCenter(new Vector3());
+    const size = bounds.getSize(new Vector3());
+    const matrix = new Matrix4().compose(
+      new Vector3(
+        modelTransform.position.x,
+        modelTransform.position.y,
+        modelTransform.position.z,
+      ),
+      new Quaternion().setFromEuler(
+        new Euler(
+          (modelTransform.rotation.x * Math.PI) / 180,
+          (modelTransform.rotation.y * Math.PI) / 180,
+          (modelTransform.rotation.z * Math.PI) / 180,
+          'XYZ',
+        ),
+      ),
+      new Vector3(
+        modelTransform.scale.x,
+        modelTransform.scale.y,
+        modelTransform.scale.z,
+      ),
+    );
+    center.applyMatrix4(matrix);
+    const modelSize = Math.max(
+      0.12,
+      Math.min(
+        Math.max(domain.x, domain.y, domain.z) * 0.18,
+        Math.max(size.x, size.y, size.z) * 0.28,
+      ),
+    );
+    geometry.dispose();
+    return { center, modelSize };
+  }, [loadedGeometry, modelTransform, domain]);
+
+  const liftDirection = new Vector3(0, 0, aeroForces.cl < 0 ? -1 : 1);
+  const sideDirection = new Vector3(0, aeroForces.cs < 0 ? -1 : 1, 0);
+
+  return (
+    <>
+      <ForceArrow
+        center={geometryState.center}
+        direction={new Vector3(1, 0, 0)}
+        coefficient={aeroForces.cd}
+        forceNewton={aeroForces.dragN}
+        color="#f59e0b"
+        label={`Drag Cd: ${aeroForces.cd.toFixed(3)}`}
+        modelSize={geometryState.modelSize}
+      />
+      <ForceArrow
+        center={geometryState.center.clone().add(new Vector3(0, 0, geometryState.modelSize * 0.08))}
+        direction={liftDirection}
+        coefficient={Math.abs(aeroForces.cl)}
+        forceNewton={aeroForces.liftN}
+        color={aeroForces.cl < 0 ? '#22d3ee' : '#34d399'}
+        label={
+          aeroForces.cl < 0
+            ? `Downforce Cl: ${Math.abs(aeroForces.cl).toFixed(3)}`
+            : `Lift Cl: ${aeroForces.cl.toFixed(3)}`
+        }
+        modelSize={geometryState.modelSize}
+      />
+      <ForceArrow
+        center={geometryState.center.clone().add(new Vector3(0, geometryState.modelSize * 0.08, 0))}
+        direction={sideDirection}
+        coefficient={Math.abs(aeroForces.cs)}
+        forceNewton={aeroForces.sideN}
+        color="#a78bfa"
+        label={`Side Cs: ${aeroForces.cs.toFixed(3)}`}
+        modelSize={geometryState.modelSize}
+      />
+    </>
+  );
+}
+
 function Viewport({
   domain,
   domainCenter,
   modelTransform,
   meshUrl,
+  aeroForces,
+  showForceVectors,
   selectedFace,
   wireframe,
   showGrid,
@@ -294,6 +441,8 @@ function Viewport({
   domainCenter: DomainCenter;
   modelTransform: ModelTransform;
   meshUrl: string;
+  aeroForces: AeroForces | null;
+  showForceVectors: boolean;
   selectedFace: DomainFace | null;
   wireframe: boolean;
   showGrid: boolean;
@@ -370,6 +519,16 @@ function Viewport({
               <StlModel url={meshUrl} />
             </group>
           </MeshErrorBoundary>
+        </Suspense>
+      )}
+      {meshUrl && aeroForces && showForceVectors && (
+        <Suspense fallback={null}>
+          <AeroForceArrows
+            url={meshUrl}
+            aeroForces={aeroForces}
+            modelTransform={modelTransform}
+            domain={domain}
+          />
         </Suspense>
       )}
       <DomainOrbitControls center={domainCenter} />
@@ -576,6 +735,11 @@ export function WorkspacePage({
     project.flowRegime ?? 'incompressible',
   );
   const [temperatureK, setTemperatureK] = useState(project.temperatureK ?? 300);
+  const [referenceArea] = useState(project.referenceArea ?? null);
+  const [referenceLength] = useState(project.referenceLength ?? null);
+  const [aeroForces, setAeroForces] = useState<AeroForces | null>(
+    project.aeroForces ?? null,
+  );
   const [timeMode, setTimeMode] = useState<TimeMode>(project.timeMode ?? 'steady');
   const [iterations, setIterations] = useState(
     project.iterations ?? project.endTime ?? 100,
@@ -609,6 +773,7 @@ export function WorkspacePage({
   const [wireframe, setWireframe] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [showAxes, setShowAxes] = useState(true);
+  const [showForceVectors, setShowForceVectors] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(Boolean(project.domain));
   const [error, setError] = useState<string | null>(null);
@@ -669,7 +834,11 @@ export function WorkspacePage({
     };
     const onMetrics = (event: Event) => {
       const payload = JSON.parse((event as MessageEvent<string>).data) as
-        Partial<SolverMetrics>;
+        Partial<SolverMetrics> & { aeroForces?: AeroForces };
+      if (payload.aeroForces) {
+        setAeroForces(payload.aeroForces);
+        setShowForceVectors(true);
+      }
       if (
         typeof payload.time !== 'number' ||
         typeof payload.progressPercent !== 'number' ||
@@ -987,6 +1156,8 @@ export function WorkspacePage({
         kinematicViscosity,
         flowRegime,
         temperatureK,
+        referenceArea,
+        referenceLength,
         iterations,
         writeInterval,
         timeMode,
@@ -1039,6 +1210,7 @@ export function WorkspacePage({
     setSolverLogs([]);
     setSolverMetrics([]);
     setSolverProgress(null);
+    setAeroForces(null);
     setSolverJobStatus('queued');
     try {
       const job = await projectsApi.startSolver(project.id);
@@ -1875,6 +2047,27 @@ export function WorkspacePage({
                         )}
                     </div>
                   </div>
+                  {aeroForces && (
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="rounded border border-amber-900/60 bg-amber-950/20 p-2">
+                        <div className="text-[9px] uppercase tracking-wider text-amber-300/70">Cd</div>
+                        <div className="mono mt-1 text-sm text-amber-300">{aeroForces.cd.toFixed(3)}</div>
+                        <div className="mono mt-1 text-[9px] text-slate-500">{aeroForces.dragN.toFixed(2)} N</div>
+                      </div>
+                      <div className="rounded border border-cyan-900/60 bg-cyan-950/20 p-2">
+                        <div className="text-[9px] uppercase tracking-wider text-cyan-300/70">
+                          {aeroForces.cl < 0 ? 'Downforce Cl' : 'Lift Cl'}
+                        </div>
+                        <div className="mono mt-1 text-sm text-cyan-300">{aeroForces.cl.toFixed(3)}</div>
+                        <div className="mono mt-1 text-[9px] text-slate-500">{aeroForces.liftN.toFixed(2)} N</div>
+                      </div>
+                      <div className="rounded border border-violet-900/60 bg-violet-950/20 p-2">
+                        <div className="text-[9px] uppercase tracking-wider text-violet-300/70">Side Cs</div>
+                        <div className="mono mt-1 text-sm text-violet-300">{aeroForces.cs.toFixed(3)}</div>
+                        <div className="mono mt-1 text-[9px] text-slate-500">{aeroForces.sideN.toFixed(2)} N</div>
+                      </div>
+                    </div>
+                  )}
                   <ResidualChart
                     points={solverMetrics}
                     xAxisLabel={
@@ -1959,6 +2152,11 @@ export function WorkspacePage({
                         enabled={wireframe}
                         onToggle={() => setWireframe((value) => !value)}
                       />
+                      <ToggleRow
+                        label="Force Vectors"
+                        enabled={showForceVectors}
+                        onToggle={() => setShowForceVectors((value) => !value)}
+                      />
                     </div>
                   </div>
                   <div className="border-t border-[#252b32] pt-4">
@@ -1984,6 +2182,14 @@ export function WorkspacePage({
               <span className="mono text-slate-500">3D</span>
             </div>
             <div className="mono flex items-center gap-3 text-[9px] text-slate-600">
+              <button
+                type="button"
+                onClick={() => setShowForceVectors((value) => !value)}
+                disabled={!aeroForces}
+                className="rounded border border-[#303741] bg-[#11161b] px-2 py-1 text-[9px] text-slate-400 hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Force Vectors {showForceVectors ? 'On' : 'Off'}
+              </button>
               <span>X {domain.x.toFixed(2)} m</span>
               <span>Y {domain.y.toFixed(2)} m</span>
               <span>Z {domain.z.toFixed(2)} m</span>
@@ -1995,6 +2201,8 @@ export function WorkspacePage({
               domainCenter={domainCenter}
               modelTransform={modelTransform}
               meshUrl={meshUrl.trim() ? resolveApiUrl(meshUrl.trim()) : ''}
+              aeroForces={aeroForces}
+              showForceVectors={showForceVectors}
               selectedFace={section === 'Boundary Conditions' ? selectedFace : null}
               wireframe={wireframe}
               showGrid={showGrid}

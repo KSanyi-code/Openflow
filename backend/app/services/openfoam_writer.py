@@ -145,7 +145,37 @@ mergePatchPairs
     _write(case_dir / "system" / "blockMeshDict", content)
 
 
-def _write_control_dict(case_dir: Path, config: ProjectConfig) -> None:
+def _stl_bounding_box(mesh_path: Path) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    if not mesh_path.is_file():
+        raise FileNotFoundError(f"STL mesh not found: {mesh_path}")
+    with mesh_path.open("rb") as source:
+        header = source.read(84)
+        if len(header) != 84:
+            raise ValueError(f"Invalid STL mesh: {mesh_path}")
+        triangle_count = struct.unpack("<I", header[80:84])[0]
+        minimum = [float("inf")] * 3
+        maximum = [float("-inf")] * 3
+        for _ in range(triangle_count):
+            facet = source.read(50)
+            if len(facet) != 50:
+                raise ValueError(f"Binary STL is truncated: {mesh_path}")
+            values = struct.unpack("<12fH", facet)
+            for vertex_index in range(3):
+                offset = 3 + vertex_index * 3
+                for axis in range(3):
+                    value = float(values[offset + axis])
+                    minimum[axis] = min(minimum[axis], value)
+                    maximum[axis] = max(maximum[axis], value)
+    if not all(math.isfinite(value) for value in minimum + maximum):
+        raise ValueError(f"STL mesh has invalid bounding coordinates: {mesh_path}")
+    return tuple(minimum), tuple(maximum)
+
+
+def _write_control_dict(
+    case_dir: Path,
+    config: ProjectConfig,
+    mesh_present: bool = False,
+) -> None:
     solver = (
         "incompressibleFluid"
         if config.flow_regime is FlowRegime.INCOMPRESSIBLE
@@ -176,6 +206,53 @@ writeCompression off;
 timeFormat      general;
 timePrecision   6;
 runTimeModifiable true;
+"""
+    if mesh_present:
+        inlet_velocity = max(
+            (
+                condition.velocity_magnitude
+                for condition in config.boundary_conditions.values()
+                if condition.type is BoundaryConditionType.VELOCITY_INLET
+            ),
+            default=0.0,
+        )
+        if inlet_velocity > 0:
+            mesh_path = case_dir / "constant" / "triSurface" / str(config.mesh_file)
+            minimum, maximum = _stl_bounding_box(mesh_path)
+            center = tuple((minimum[index] + maximum[index]) / 2 for index in range(3))
+            dimensions = tuple(maximum[index] - minimum[index] for index in range(3))
+            a_ref = (
+                config.reference_area
+                if config.reference_area is not None
+                else max(dimensions[1] * dimensions[2], 1e-4)
+            )
+            l_ref = (
+                config.reference_length
+                if config.reference_length is not None
+                else max(dimensions[0], 1e-3)
+            )
+            rho_setting = "rho;" if config.flow_regime is FlowRegime.COMPRESSIBLE else "rhoInf;"
+            content += f"""
+functions
+{{
+    forceCoeffs1
+    {{
+        type            forceCoeffs;
+        libs            ("libforces.so");
+        writeControl    timeStep;
+        writeInterval   1;
+        patches         ({STL_PATCH_NAME});
+        rho             {rho_setting}
+        rhoInf          1.225;
+        CofR            ({_number(center[0])} {_number(center[1])} {_number(center[2])});
+        liftDir         (0 0 1);
+        dragDir         (1 0 0);
+        pitchAxis       (0 1 0);
+        magUInf         {_number(inlet_velocity)};
+        lRef            {_number(l_ref)};
+        Aref            {_number(a_ref)};
+    }}
+}}
 """
     _write(case_dir / "system" / "controlDict", content)
 
@@ -1217,7 +1294,7 @@ def generate_case(case_dir: Path, config: ProjectConfig) -> None:
             (case_dir / "system" / dictionary).unlink(missing_ok=True)
 
     _write_block_mesh(case_dir, config)
-    _write_control_dict(case_dir, config)
+    _write_control_dict(case_dir, config, mesh_present)
     _write_fv_schemes(case_dir, config)
     _write_fv_solution(case_dir, config)
     _write_decompose_dict(case_dir)

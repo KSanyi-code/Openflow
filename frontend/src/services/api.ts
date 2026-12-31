@@ -73,6 +73,8 @@ export const projectsApi = {
       kinematicViscosity: number;
       flowRegime: FlowRegime;
       temperatureK: number;
+      referenceArea?: number | null;
+      referenceLength?: number | null;
       iterations: number;
       writeInterval: number;
       timeMode: TimeMode;
